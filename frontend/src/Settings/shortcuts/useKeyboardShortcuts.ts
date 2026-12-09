@@ -55,7 +55,7 @@ export function useKeyboardShortcuts(
     
     const isAiEditorShortcut = isInputFocused &&
       (event.metaKey || event.ctrlKey || event.altKey) &&
-      !!target.closest('.cm-editor');
+      !!target.closest('.cm-editor, .monaco-editor');
     
     // Check each shortcut
     for (const [actionId, config] of Object.entries(shortcuts)) {

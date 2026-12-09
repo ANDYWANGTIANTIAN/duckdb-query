@@ -1,9 +1,329 @@
 /**
- * Regression 2026-07-28: CodeMirror kept the first onChange closure forever,
- * so later SQLQueryPanel state such as system LIMIT provenance was invisible.
+ * Regression & contract tests for the Monaco-based SQLEditor component:
+ * - Callback freshness (onChange / onExecute) across rerenders
+ * - Controlled external value sync does not spuriously emit onChange
+ * - Keyboard execution shortcuts (Ctrl/Cmd+Enter, WinCtrl+Enter, F8)
+ * - Structured error diagnostic -> Monaco setModelMarkers synchronization & clear
+ * - Light/Dark root class MutationObserver theme synchronization
+ * - Read-only guard on apiRef.insertText and clean disposal on unmount
  */
-import { render, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { createRef } from 'react';
+import { act, render, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+type ContentListener = (event: { changes: unknown[]; isFlush: boolean }) => void;
+
+const stubState = vi.hoisted(() => {
+  const registeredLanguages: Array<{ id: string }> = [];
+  const commands = new Map<number, () => void>();
+  let contentListeners: ContentListener[] = [];
+  let currentValue = '';
+  let currentSelection = {
+    startLineNumber: 1,
+    startColumn: 1,
+    endLineNumber: 1,
+    endColumn: 1,
+    positionLineNumber: 1,
+    positionColumn: 1,
+    selectionStartLineNumber: 1,
+    selectionStartColumn: 1,
+  };
+
+  const reset = () => {
+    registeredLanguages.length = 0;
+    commands.clear();
+    contentListeners = [];
+    currentValue = '';
+    currentSelection = {
+      startLineNumber: 1,
+      startColumn: 1,
+      endLineNumber: 1,
+      endColumn: 1,
+      positionLineNumber: 1,
+      positionColumn: 1,
+      selectionStartLineNumber: 1,
+      selectionStartColumn: 1,
+    };
+  };
+
+  const emitContentChange = (isFlush = false) => {
+    for (const listener of [...contentListeners]) {
+      listener({ changes: [], isFlush });
+    }
+  };
+
+  const getLines = () => currentValue.split('\n');
+
+  const modelDispose = vi.fn();
+  const model = {
+    getValue: vi.fn(() => currentValue),
+    setValue: vi.fn((next: string) => {
+      currentValue = next;
+      const lines = getLines();
+      const lastLine = lines.length;
+      const lastCol = lines[lastLine - 1].length + 1;
+      currentSelection = {
+        startLineNumber: lastLine,
+        startColumn: lastCol,
+        endLineNumber: lastLine,
+        endColumn: lastCol,
+        positionLineNumber: lastLine,
+        positionColumn: lastCol,
+        selectionStartLineNumber: lastLine,
+        selectionStartColumn: lastCol,
+      };
+      emitContentChange(true);
+    }),
+    getLineCount: vi.fn(() => getLines().length),
+    getLineMaxColumn: vi.fn((lineNumber: number) => {
+      const lines = getLines();
+      const line = lines[lineNumber - 1] ?? '';
+      return line.length + 1;
+    }),
+    getValueInRange: vi.fn((range: {
+      startLineNumber: number;
+      startColumn: number;
+      endLineNumber: number;
+      endColumn: number;
+    }) => {
+      const lines = getLines();
+      if (range.startLineNumber === range.endLineNumber) {
+        const line = lines[range.startLineNumber - 1] ?? '';
+        return line.slice(range.startColumn - 1, range.endColumn - 1);
+      }
+      return currentValue;
+    }),
+    getFullModelRange: vi.fn(() => {
+      const lines = getLines();
+      return {
+        startLineNumber: 1,
+        startColumn: 1,
+        endLineNumber: lines.length,
+        endColumn: lines[lines.length - 1].length + 1,
+      };
+    }),
+    getPositionAt: vi.fn((offset: number) => ({ lineNumber: 1, column: offset + 1 })),
+    getOffsetAt: vi.fn((pos: { lineNumber: number; column: number }) => pos.column - 1),
+    dispose: modelDispose,
+  };
+
+  const editorDispose = vi.fn();
+  const focus = vi.fn();
+  const updateOptions = vi.fn();
+  const layout = vi.fn();
+
+  const applyRangeEdit = (
+    range: {
+      startLineNumber?: number;
+      startColumn?: number;
+      endLineNumber?: number;
+      endColumn?: number;
+    },
+    text: string
+  ) => {
+    const lines = getLines();
+    const startLine = Math.max(1, range.startLineNumber ?? 1);
+    const endLine = Math.max(startLine, range.endLineNumber ?? startLine);
+    const startCol = Math.max(1, range.startColumn ?? 1);
+    const endCol = Math.max(1, range.endColumn ?? startCol);
+
+    const before = lines.slice(0, startLine - 1);
+    const startText = (lines[startLine - 1] ?? '').slice(0, startCol - 1);
+    const endText = (lines[endLine - 1] ?? '').slice(endCol - 1);
+    const after = lines.slice(endLine);
+
+    const inserted = `${startText}${text}${endText}`;
+    currentValue = [...before, inserted, ...after].join('\n');
+    const newCol = startCol + text.length;
+    currentSelection = {
+      startLineNumber: startLine,
+      startColumn: newCol,
+      endLineNumber: startLine,
+      endColumn: newCol,
+      positionLineNumber: startLine,
+      positionColumn: newCol,
+      selectionStartLineNumber: startLine,
+      selectionStartColumn: newCol,
+    };
+    emitContentChange(false);
+  };
+
+  const editorInstance = {
+    getModel: vi.fn(() => model),
+    setModel: vi.fn(),
+    getValue: vi.fn(() => currentValue),
+    setValue: vi.fn((next: string) => model.setValue(next)),
+    getSelection: vi.fn(() => currentSelection),
+    setSelection: vi.fn((next: typeof currentSelection) => {
+      currentSelection = next;
+    }),
+    getPosition: vi.fn(() => ({
+      lineNumber: currentSelection.positionLineNumber,
+      column: currentSelection.positionColumn,
+    })),
+    setPosition: vi.fn((pos: { lineNumber: number; column: number }) => {
+      currentSelection = {
+        startLineNumber: pos.lineNumber,
+        startColumn: pos.column,
+        endLineNumber: pos.lineNumber,
+        endColumn: pos.column,
+        positionLineNumber: pos.lineNumber,
+        positionColumn: pos.column,
+        selectionStartLineNumber: pos.lineNumber,
+        selectionStartColumn: pos.column,
+      };
+    }),
+    executeEdits: vi.fn(
+      (
+        _source: string,
+        edits: Array<{
+          range: {
+            startLineNumber?: number;
+            startColumn?: number;
+            endLineNumber?: number;
+            endColumn?: number;
+          };
+          text: string;
+        }>
+      ) => {
+        for (const edit of edits) {
+          applyRangeEdit(edit.range ?? currentSelection, edit.text ?? '');
+        }
+        return true;
+      }
+    ),
+    focus,
+    updateOptions,
+    layout,
+    getContentHeight: vi.fn(() => 120),
+    addCommand: vi.fn((keybinding: number, handler: () => void) => {
+      commands.set(keybinding, handler);
+      return `cmd-${keybinding}`;
+    }),
+    addAction: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeModelContent: vi.fn((listener: ContentListener) => {
+      contentListeners.push(listener);
+      return {
+        dispose: () => {
+          contentListeners = contentListeners.filter((item) => item !== listener);
+        },
+      };
+    }),
+    onDidFocusEditorText: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidBlurEditorText: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeCursorPosition: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidContentSizeChange: vi.fn(() => ({ dispose: vi.fn() })),
+    getDomNode: vi.fn(() => null),
+    dispose: editorDispose,
+  };
+
+  const defineTheme = vi.fn();
+  const setTheme = vi.fn();
+  const setModelMarkers = vi.fn();
+  const createModel = vi.fn((value: string) => {
+    currentValue = value;
+    return model;
+  });
+  const create = vi.fn((_container: HTMLElement, options?: { value?: string; model?: unknown }) => {
+    if (typeof options?.value === 'string' && !options?.model) {
+      currentValue = options.value;
+    }
+    return editorInstance;
+  });
+
+  const monacoMock = {
+    MarkerSeverity: { Error: 8, Warning: 4, Info: 2, Hint: 1 },
+    KeyMod: { CtrlCmd: 2048, WinCtrl: 256, Alt: 512, Shift: 1024 },
+    KeyCode: { Enter: 3, Slash: 85, F8: 66 },
+    Range: class {
+      startLineNumber: number;
+      startColumn: number;
+      endLineNumber: number;
+      endColumn: number;
+      constructor(sl: number, sc: number, el: number, ec: number) {
+        this.startLineNumber = sl;
+        this.startColumn = sc;
+        this.endLineNumber = el;
+        this.endColumn = ec;
+      }
+    },
+    Position: class {
+      lineNumber: number;
+      column: number;
+      constructor(lineNumber: number, column: number) {
+        this.lineNumber = lineNumber;
+        this.column = column;
+      }
+    },
+    Selection: class {
+      startLineNumber: number;
+      startColumn: number;
+      endLineNumber: number;
+      endColumn: number;
+      positionLineNumber: number;
+      positionColumn: number;
+      selectionStartLineNumber: number;
+      selectionStartColumn: number;
+      constructor(sl: number, sc: number, el: number, ec: number) {
+        this.startLineNumber = sl;
+        this.startColumn = sc;
+        this.endLineNumber = el;
+        this.endColumn = ec;
+        this.positionLineNumber = el;
+        this.positionColumn = ec;
+        this.selectionStartLineNumber = sl;
+        this.selectionStartColumn = sc;
+      }
+    },
+    languages: {
+      getLanguages: vi.fn(() => registeredLanguages),
+      register: vi.fn((lang: { id: string }) => {
+        registeredLanguages.push(lang);
+      }),
+      setLanguageConfiguration: vi.fn(),
+      setMonarchTokensProvider: vi.fn(),
+    },
+    editor: {
+      defineTheme,
+      setTheme,
+      setModelMarkers,
+      setModelLanguage: vi.fn(),
+      createModel,
+      create,
+    },
+  };
+
+  return {
+    monacoMock,
+    model,
+    editorInstance,
+    commands,
+    defineTheme,
+    setTheme,
+    setModelMarkers,
+    editorDispose,
+    modelDispose,
+    updateOptions,
+    reset,
+    simulateUserEdit: (nextValue: string) => {
+      currentValue = nextValue;
+      const lines = getLines();
+      const lastLine = lines.length;
+      const lastCol = lines[lastLine - 1].length + 1;
+      currentSelection = {
+        startLineNumber: lastLine,
+        startColumn: lastCol,
+        endLineNumber: lastLine,
+        endColumn: lastCol,
+        positionLineNumber: lastLine,
+        positionColumn: lastCol,
+        selectionStartLineNumber: lastLine,
+        selectionStartColumn: lastCol,
+      };
+      emitContentChange(false);
+    },
+  };
+});
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -11,32 +331,154 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
-import { SQLEditor } from '../SQLEditor';
+vi.mock('../monacoSetup', () => ({
+  getMonaco: () => stubState.monacoMock,
+}));
 
-describe('SQLEditor callback freshness', () => {
-  it('uses the latest onChange callback after rerender', async () => {
-    const initialOnChange = vi.fn();
-    const latestOnChange = vi.fn();
-    const { rerender } = render(
-      <SQLEditor value="SELECT 1" onChange={initialOnChange} />
-    );
+import { SQLEditor, type SQLEditorApi } from '../SQLEditor';
 
-    rerender(<SQLEditor value="SELECT 2" onChange={latestOnChange} />);
-
-    await waitFor(() => expect(latestOnChange).toHaveBeenCalledWith('SELECT 2'));
-    expect(initialOnChange).not.toHaveBeenCalled();
+describe('SQLEditor (Monaco)', () => {
+  beforeEach(() => {
+    stubState.reset();
+    vi.clearAllMocks();
+    document.documentElement.classList.remove('dark');
   });
 
-  it('renders a CodeMirror error marker from a structured SQL location', async () => {
-    const { container } = render(
+  afterEach(() => {
+    document.documentElement.classList.remove('dark');
+  });
+
+  it('uses latest onChange after rerender and ignores controlled external value syncs', () => {
+    const initialOnChange = vi.fn();
+    const latestOnChange = vi.fn();
+    const apiRef = createRef<SQLEditorApi>();
+
+    const { rerender } = render(
+      <SQLEditor value="SELECT 1" onChange={initialOnChange} apiRef={apiRef} />
+    );
+
+    rerender(<SQLEditor value="SELECT 2" onChange={latestOnChange} apiRef={apiRef} />);
+
+    // Controlled prop update alone must not echo onChange
+    expect(initialOnChange).not.toHaveBeenCalled();
+    expect(latestOnChange).not.toHaveBeenCalled();
+
+    act(() => {
+      stubState.simulateUserEdit('SELECT 20');
+    });
+    expect(latestOnChange).toHaveBeenCalledWith('SELECT 20');
+    expect(initialOnChange).not.toHaveBeenCalled();
+
+    act(() => {
+      apiRef.current?.insertText(' + 1');
+    });
+    expect(latestOnChange).toHaveBeenLastCalledWith('SELECT 20 + 1');
+  });
+
+  it('invokes latest onExecute on Ctrl/Cmd+Enter, WinCtrl+Enter, and F8 shortcuts', () => {
+    const initialOnExecute = vi.fn();
+    const latestOnExecute = vi.fn();
+
+    const { rerender } = render(
+      <SQLEditor value="SELECT 1" onExecute={initialOnExecute} />
+    );
+    rerender(<SQLEditor value="SELECT 1" onExecute={latestOnExecute} />);
+
+    const { KeyMod, KeyCode } = stubState.monacoMock;
+    const ctrlCmdEnter = stubState.commands.get(KeyMod.CtrlCmd | KeyCode.Enter);
+    const winCtrlEnter = stubState.commands.get(KeyMod.WinCtrl | KeyCode.Enter);
+    const f8 = stubState.commands.get(KeyCode.F8);
+
+    expect(ctrlCmdEnter).toBeTypeOf('function');
+    expect(winCtrlEnter).toBeTypeOf('function');
+    expect(f8).toBeTypeOf('function');
+
+    act(() => {
+      ctrlCmdEnter?.();
+      winCtrlEnter?.();
+      f8?.();
+    });
+
+    expect(latestOnExecute).toHaveBeenCalledTimes(3);
+    expect(initialOnExecute).not.toHaveBeenCalled();
+  });
+
+  it('maps diagnostic locations to Monaco setModelMarkers and clears them when nulled', async () => {
+    const { rerender } = render(
       <SQLEditor
         value="SELECT * FRM orders"
-        diagnostic={{ line: 1, column: 10, endColumn: 11, message: 'syntax error' }}
+        diagnostic={{ line: 1, column: 10, endColumn: 13, message: 'syntax error' }}
       />
     );
 
     await waitFor(() => {
-      expect(container.querySelector('.cm-lintRange-error')).not.toBeNull();
+      expect(stubState.setModelMarkers).toHaveBeenCalledWith(
+        stubState.model,
+        'duckdb-sql',
+        [
+          {
+            severity: 8,
+            message: 'syntax error',
+            startLineNumber: 1,
+            startColumn: 10,
+            endLineNumber: 1,
+            endColumn: 13,
+          },
+        ]
+      );
     });
+
+    rerender(<SQLEditor value="SELECT * FROM orders" diagnostic={null} />);
+
+    await waitFor(() => {
+      expect(stubState.setModelMarkers).toHaveBeenLastCalledWith(
+        stubState.model,
+        'duckdb-sql',
+        []
+      );
+    });
+  });
+
+  it('synchronizes Monaco light/dark themes when document root dark class toggles', async () => {
+    render(<SQLEditor value="SELECT 1" />);
+
+    expect(stubState.setTheme).toHaveBeenCalledWith('duckquery-light');
+
+    await act(async () => {
+      document.documentElement.classList.add('dark');
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(stubState.setTheme).toHaveBeenLastCalledWith('duckquery-dark');
+    });
+
+    await act(async () => {
+      document.documentElement.classList.remove('dark');
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(stubState.setTheme).toHaveBeenLastCalledWith('duckquery-light');
+    });
+  });
+
+  it('blocks insertText when readOnly and disposes Monaco editor resources on unmount', () => {
+    const onChange = vi.fn();
+    const apiRef = createRef<SQLEditorApi>();
+
+    const { unmount } = render(
+      <SQLEditor value="SELECT 1" readOnly onChange={onChange} apiRef={apiRef} />
+    );
+
+    act(() => {
+      apiRef.current?.insertText(' extra');
+    });
+
+    expect(stubState.model.getValue()).toBe('SELECT 1');
+    expect(onChange).not.toHaveBeenCalled();
+
+    unmount();
+    expect(stubState.editorDispose).toHaveBeenCalledTimes(1);
   });
 });

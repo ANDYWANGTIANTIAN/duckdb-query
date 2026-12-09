@@ -42,6 +42,9 @@ export default defineConfig({
             return "data-sources";
           }
           if (id.includes("node_modules")) {
+            if (id.includes("monaco-editor")) {
+              return "monaco";
+            }
             if (id.includes("codemirror")) {
               return "codemirror";
             }

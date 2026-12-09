@@ -8,21 +8,42 @@ vi.mock('../ShortcutContext', async () => {
     shortcuts: { toggleAiPanel: { shortcut: 'Cmd+L' }, navigateDataSource: { shortcut: 'Cmd+D' } },
   }) };
 });
-function Editor({ ai, navigate }: { ai: () => void; navigate: () => void }) {
+function Editor({
+  ai,
+  navigate,
+  containerClass = 'cm-editor',
+}: {
+  ai: () => void;
+  navigate: () => void;
+  containerClass?: string;
+}) {
   useKeyboardShortcuts({ toggleAiPanel: ai, navigateDataSource: navigate });
-  return <><div className="cm-editor"><textarea aria-label="SQL editor" /></div><input aria-label="Connection name" /></>;
+  return (
+    <>
+      <div className={containerClass}>
+        <textarea aria-label="SQL editor" />
+      </div>
+      <input aria-label="Connection name" />
+    </>
+  );
 }
 describe('AI shortcut in the SQL editor', () => {
   beforeEach(() => { vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel'); });
   afterEach(() => vi.restoreAllMocks());
-  it('opens AI in the editor but keeps navigation shortcuts suppressed while typing', () => {
-    const ai = vi.fn(); const navigate = vi.fn(); render(<Editor ai={ai} navigate={navigate} />);
-    const editor = screen.getByLabelText('SQL editor'); editor.focus();
-    fireEvent.keyDown(editor, { key: 'l', metaKey: true });
-    expect(ai).toHaveBeenCalledOnce();
-    fireEvent.keyDown(editor, { key: 'd', metaKey: true });
-    expect(navigate).not.toHaveBeenCalled();
-  });
+  it.each(['cm-editor', 'monaco-editor'])(
+    'opens AI in %s but keeps navigation shortcuts suppressed while typing',
+    (containerClass) => {
+      const ai = vi.fn();
+      const navigate = vi.fn();
+      render(<Editor ai={ai} navigate={navigate} containerClass={containerClass} />);
+      const editor = screen.getByLabelText('SQL editor');
+      editor.focus();
+      fireEvent.keyDown(editor, { key: 'l', metaKey: true });
+      expect(ai).toHaveBeenCalledOnce();
+      fireEvent.keyDown(editor, { key: 'd', metaKey: true });
+      expect(navigate).not.toHaveBeenCalled();
+    }
+  );
   it('does not intercept the shortcut in an ordinary form input', () => {
     const ai = vi.fn(); render(<Editor ai={ai} navigate={vi.fn()} />);
     const input = screen.getByLabelText('Connection name'); input.focus();

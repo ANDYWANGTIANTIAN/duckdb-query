@@ -1,37 +1,21 @@
 /**
  * SQL 编辑器组件
- * 使用 CodeMirror 6 实现 SQL 语法高亮和自动补全
+ * 基于本地离线打包的 Monaco Editor 实现 DuckDB 2.0 语法高亮、错误波浪线诊断与 VS Code 交互。
  */
 
-import React, { useEffect, useRef, useMemo } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  EditorView,
-  keymap,
-  placeholder as placeholderExt,
-  lineNumbers,
-  highlightActiveLine,
-  highlightActiveLineGutter,
-} from '@codemirror/view';
-import { EditorState, Compartment } from '@codemirror/state';
-import { sql } from '@codemirror/lang-sql';
-import { duckDBDialect } from './sqlDialect';
-import { defaultKeymap, history, historyKeymap } from '@codemirror/commands';
-import { completionKeymap } from '@codemirror/autocomplete';
-import { getSqlEditorIsDarkMode, sqlEditorThemeExtensions } from './sqlEditorTheme';
-import { createSqlEditorLayoutTheme } from './sqlEditorLayoutTheme';
-import { useSqlEditorDarkMode } from './useSqlEditorDarkMode';
-import { lintKeymap, setDiagnostics } from '@codemirror/lint';
-import { searchKeymap, highlightSelectionMatches } from '@codemirror/search';
-import { cn } from '@/lib/utils';
-import { buildSqlAutocompletion, triggerCompletionIfFocused } from './sqlColumnCompletion';
+import type * as Monaco from 'monaco-editor/editor/editor.api';
 
-export interface SQLErrorDiagnostic {
-  line: number;
-  column: number;
-  endColumn?: number;
-  message: string;
-}
+import { cn } from '@/lib/utils';
+import { applyMonacoDiagnostic, type SQLErrorDiagnostic } from './monacoDiagnostics';
+import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
+import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
+import { getMonaco } from './monacoSetup';
+import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
+import { useSqlEditorDarkMode } from './useSqlEditorDarkMode';
+
+export type { SQLErrorDiagnostic };
 
 /** Imperative API for callers outside the editor (command palette, explorer). */
 export interface SQLEditorApi {
@@ -45,7 +29,7 @@ export interface SQLEditorProps {
   value: string;
   /** 内容变化回调 */
   onChange?: (value: string) => void;
-  /** 执行回调 (Ctrl+Enter) */
+  /** 执行回调 (Ctrl+Enter / Cmd+Enter / F8) */
   onExecute?: () => void;
   /** 是否只读 */
   readOnly?: boolean;
@@ -57,13 +41,13 @@ export interface SQLEditorProps {
   minHeight?: string;
   /** 最大高度 */
   maxHeight?: string;
-  /** 表名列表（用于自动补全） */
+  /** 表名列表（保留供 Phase 3 补全联动） */
   tables?: string[];
-  /** 列名映射（表名 -> 列名列表，用于自动补全） */
+  /** 列名映射（保留供 Phase 3 补全联动） */
   columns?: Record<string, string[]>;
-  /** 当前 SQL 涉及表的列名（用于 WHERE 等位置的列前缀补全，含中文列名） */
+  /** 当前 SQL 涉及表的列名（保留供 Phase 3 补全联动） */
   columnNameHints?: string[];
-  /** FROM 主表名（提升 schema 补全对当前表的列识别） */
+  /** FROM 主表名（保留供 Phase 3 补全联动） */
   defaultTable?: string;
   /** 是否自动聚焦 */
   autoFocus?: boolean;
@@ -73,6 +57,50 @@ export interface SQLEditorProps {
   fill?: boolean;
   /** 编辑器创建后回填命令式 API */
   apiRef?: React.MutableRefObject<SQLEditorApi | null>;
+}
+
+function buildEditorOptions(params: {
+  fill: boolean;
+  readOnly: boolean;
+  theme: string;
+}): Monaco.editor.IStandaloneEditorConstructionOptions {
+  const { fill, readOnly, theme } = params;
+  return {
+    language: DUCKDB_MONACO_LANGUAGE_ID,
+    theme,
+    readOnly,
+    automaticLayout: true,
+    fontFamily: resolveEditorFontFamily(),
+    fontSize: 13,
+    lineHeight: 22,
+    padding: { top: 8, bottom: 8 },
+    minimap: { enabled: false },
+    scrollBeyondLastLine: false,
+    wordWrap: 'off',
+    lineNumbers: fill ? 'on' : 'off',
+    renderLineHighlight: fill ? 'all' : 'none',
+    glyphMargin: false,
+    folding: fill,
+    showFoldingControls: 'mouseover',
+    lineDecorationsWidth: fill ? 10 : 6,
+    lineNumbersMinChars: 3,
+    multiCursorModifier: 'alt',
+    bracketPairColorization: { enabled: true },
+    matchBrackets: 'always',
+    autoClosingBrackets: 'languageDefined',
+    autoClosingQuotes: 'languageDefined',
+    autoSurround: 'languageDefined',
+    tabSize: 2,
+    insertSpaces: true,
+    detectIndentation: false,
+    find: {
+      addExtraSpaceOnTop: false,
+      autoFindInSelection: 'multiline',
+      seedSearchStringFromSelection: 'always',
+    },
+    quickSuggestions: false,
+    wordBasedSuggestions: 'off',
+  };
 }
 
 /**
@@ -87,10 +115,10 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   className,
   minHeight = '200px',
   maxHeight = '400px',
-  tables = [],
-  columns = {},
-  columnNameHints = [],
-  defaultTable,
+  tables: _tables = [],
+  columns: _columns = {},
+  columnNameHints: _columnNameHints = [],
+  defaultTable: _defaultTable,
   autoFocus = false,
   diagnostic = null,
   fill = false,
@@ -99,31 +127,11 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   const { t } = useTranslation('common');
   const isDarkMode = useSqlEditorDarkMode();
   const containerRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<EditorView | null>(null);
-  const placeholderCompartment = useRef(new Compartment());
-  const themeCompartment = useRef(new Compartment());
-  const layoutCompartment = useRef(new Compartment());
-  const readOnlyCompartment = useRef(new Compartment());
-  const sqlCompartment = useRef(new Compartment());
-  const columnHintsRef = useRef<string[]>(columnNameHints);
-  const defaultTableRef = useRef(defaultTable);
-  const schemaRef = useRef<Record<string, string[]>>({});
+  const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const modelRef = useRef<Monaco.editor.ITextModel | null>(null);
+  const monacoRef = useRef<ReturnType<typeof getMonaco> | null>(null);
+  const isApplyingExternalValueRef = useRef(false);
 
-  const buildSqlExtensions = () => [
-    sql({
-      dialect: duckDBDialect,
-      upperCaseKeywords: true,
-    }),
-    buildSqlAutocompletion({
-      schema: schemaRef.current,
-      dialect: duckDBDialect,
-      defaultTable: defaultTableRef.current,
-      getColumnNames: () => columnHintsRef.current,
-    }),
-  ];
-
-  // 使用 ref 保存最新的 onExecute 回调，避免闭包陷阱
-  // 因为 CodeMirror 的 keymap 初始化后不会随组件 props 更新而重建
   const onExecuteRef = useRef(onExecute);
   useEffect(() => {
     onExecuteRef.current = onExecute;
@@ -134,261 +142,167 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     onChangeRef.current = onChange;
   }, [onChange]);
 
+  const readOnlyRef = useRef(readOnly);
   useEffect(() => {
-    columnHintsRef.current = columnNameHints;
-  }, [columnNameHints]);
+    readOnlyRef.current = readOnly;
+  }, [readOnly]);
+
+  const placeholderText =
+    placeholder ||
+    t('query.sql.placeholder', '输入 SQL，Ctrl+Space 补全，Ctrl+Enter 执行');
 
   useEffect(() => {
-    defaultTableRef.current = defaultTable;
-  }, [defaultTable]);
+    const host = containerRef.current;
+    if (!host) return undefined;
 
-  // 构建自动补全的 schema
-  // CodeMirror SQL 的 schema 格式: { tableName: [columnName1, columnName2, ...] }
-  const schema = useMemo(() => {
-    const result: Record<string, string[]> = {};
-    // 确保所有表都在 schema 中，即使没有列信息
-    tables.forEach((table) => {
-      result[table] = columns[table] || [];
+    const monaco = getMonaco();
+    monacoRef.current = monaco;
+
+    const initialTheme = syncMonacoTheme(monaco, getSqlEditorIsDarkMode());
+    const model = monaco.editor.createModel(value, DUCKDB_MONACO_LANGUAGE_ID);
+    const editor = monaco.editor.create(host, {
+      model,
+      ...buildEditorOptions({
+        fill,
+        readOnly,
+        theme: initialTheme,
+      }),
     });
-    schemaRef.current = result;
-    return result;
-  }, [tables, columns]);
 
-  // 创建执行快捷键
-  const executeKeymap = useMemo(() => {
-    const run = () => {
-      if (onExecuteRef.current) {
-        onExecuteRef.current();
-        return true;
-      }
-      return false;
+    modelRef.current = model;
+    editorRef.current = editor;
+
+    const runExecute = () => {
+      onExecuteRef.current?.();
     };
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runExecute);
+    editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.Enter, runExecute);
+    editor.addCommand(monaco.KeyCode.F8, runExecute);
 
-    return [
-      {
-        key: 'Mod-Enter', // Mac: Cmd-Enter, Win: Ctrl-Enter
-        run,
-      },
-      {
-        key: 'Ctrl-Enter', // Explicit support for Ctrl-Enter on Mac to match placeholder text
-        run,
-      },
-      {
-        key: 'F8', // Common DBeaver/Datagrip shortcut
-        run,
+    const changeDisposable = editor.onDidChangeModelContent(() => {
+      if (isApplyingExternalValueRef.current) {
+        return;
       }
-    ];
-  }, []);
+      onChangeRef.current?.(model.getValue());
+    });
 
-  // 获取实际的 placeholder 文本
-  const placeholderText = placeholder || t('query.sql.placeholder', '输入 SQL，Ctrl+Space 补全，Ctrl+Enter 执行');
-
-  // 初始化编辑器
-  useEffect(() => {
-    if (!containerRef.current) return;
-
-    // 如果编辑器已存在，先销毁
-    if (editorRef.current) {
-      editorRef.current.destroy();
+    let sizeDisposable: Monaco.IDisposable | null = null;
+    if (!fill && minHeight !== '100%') {
+      const updateDynamicHeight = () => {
+        const contentHeight = Math.max(1, Math.ceil(editor.getContentHeight()));
+        host.style.height = `${contentHeight}px`;
+        editor.layout();
+      };
+      sizeDisposable = editor.onDidContentSizeChange(updateDynamicHeight);
+      updateDynamicHeight();
     }
 
-    // 创建编辑器状态
-    const state = EditorState.create({
-      doc: value,
-      extensions: [
-        // 基础功能
-        history(),
-        highlightSelectionMatches(),
-        ...(fill ? [lineNumbers(), highlightActiveLine(), highlightActiveLineGutter()] : []),
-
-        // 快捷键
-        keymap.of([
-          ...executeKeymap,
-          ...defaultKeymap,
-          ...historyKeymap,
-          ...completionKeymap,
-          ...lintKeymap,
-          ...searchKeymap,
-        ]),
-
-        // 占位符
-        placeholderCompartment.current.of(placeholderExt(placeholderText)),
-
-        layoutCompartment.current.of(
-          createSqlEditorLayoutTheme(fill ? {} : { minHeight, maxHeight })
-        ),
-
-        sqlCompartment.current.of(buildSqlExtensions()),
-
-        themeCompartment.current.of(sqlEditorThemeExtensions(getSqlEditorIsDarkMode())),
-
-        // 只读模式
-        readOnlyCompartment.current.of(EditorState.readOnly.of(readOnly)),
-
-        // 更新监听
-        EditorView.updateListener.of((update) => {
-          if (update.docChanged && onChangeRef.current) {
-            onChangeRef.current(update.state.doc.toString());
-          }
-        }),
-
-      ],
-    });
-
-    // 创建编辑器视图
-    const view = new EditorView({
-      state,
-      parent: containerRef.current,
-    });
-
-    editorRef.current = view;
     if (apiRef) {
       apiRef.current = {
         insertText: (text: string) => {
-          const v = editorRef.current;
-          if (!v || v.state.readOnly) return;
-          v.dispatch(v.state.replaceSelection(text));
-          v.focus();
+          const activeEditor = editorRef.current;
+          const activeModel = modelRef.current;
+          if (!activeEditor || !activeModel || readOnlyRef.current) return;
+          const selection = activeEditor.getSelection();
+          const lastLine = activeModel.getLineCount();
+          const lastColumn = activeModel.getLineMaxColumn(lastLine);
+          const range = selection ?? new monaco.Range(lastLine, lastColumn, lastLine, lastColumn);
+          activeEditor.executeEdits('sql-editor-api', [
+            {
+              range,
+              text,
+              forceMoveMarkers: true,
+            },
+          ]);
+          activeEditor.focus();
         },
         focus: () => editorRef.current?.focus(),
       };
     }
 
-    // 自动聚焦
     if (autoFocus) {
-      view.focus();
+      editor.focus();
     }
 
     return () => {
-      view.destroy();
-      if (apiRef) apiRef.current = null;
+      sizeDisposable?.dispose();
+      changeDisposable.dispose();
+      if (apiRef) {
+        apiRef.current = null;
+      }
+      editorRef.current = null;
+      modelRef.current = null;
+      editor.dispose();
+      model.dispose();
     };
   }, []);
 
+  // 同步外部受控 value 变化（加防重入标记避免回环触发 onChange）
   useEffect(() => {
-    editorRef.current?.dispatch({ effects: placeholderCompartment.current.reconfigure(placeholderExt(placeholderText)) });
-  }, [placeholderText]);
+    const model = modelRef.current;
+    if (!model || model.getValue() === value) return;
 
-  // 同步外部值变化
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    const currentValue = view.state.doc.toString();
-    if (currentValue !== value) {
-      view.dispatch({
-        changes: {
-          from: 0,
-          to: currentValue.length,
-          insert: value,
-        },
-      });
+    isApplyingExternalValueRef.current = true;
+    try {
+      model.setValue(value);
+    } finally {
+      isApplyingExternalValueRef.current = false;
     }
   }, [value]);
 
+  // 映射后端 Parser/Binder 错误坐标到 Monaco 红色波浪线
   useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-    if (!diagnostic) {
-      view.dispatch(setDiagnostics(view.state, []));
-      return;
-    }
-    const lineNumber = Math.min(
-      Math.max(1, diagnostic.line),
-      view.state.doc.lines
-    );
-    const line = view.state.doc.line(lineNumber);
-    const from = Math.min(line.to, line.from + Math.max(0, diagnostic.column - 1));
-    const requestedEnd = diagnostic.endColumn ?? diagnostic.column + 1;
-    const to = Math.min(line.to, Math.max(from, line.from + requestedEnd - 1));
-    view.dispatch(setDiagnostics(view.state, [{
-      from,
-      to,
-      severity: 'error',
-      message: diagnostic.message,
-    }]));
+    const monaco = monacoRef.current;
+    const model = modelRef.current;
+    if (!monaco || !model) return;
+    applyMonacoDiagnostic(monaco, model, diagnostic);
   }, [diagnostic, value]);
 
+  // 同步主题变化（亮/暗双主题 CSS 变量联动）
   useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
+    const monaco = monacoRef.current;
+    if (!monaco) return;
+    syncMonacoTheme(monaco, isDarkMode);
+  }, [isDarkMode]);
 
-    view.dispatch({
-      effects: layoutCompartment.current.reconfigure(
-        createSqlEditorLayoutTheme(fill ? {} : { minHeight, maxHeight })
-      ),
-    });
-  }, [minHeight, maxHeight]);
-
-  // 同步主题变化
+  // 同步只读与 fill 布局模式
   useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    const checkTheme = () => {
-      view.dispatch({
-        effects: themeCompartment.current.reconfigure(
-          sqlEditorThemeExtensions(getSqlEditorIsDarkMode())
-        ),
-      });
-    };
-
-    checkTheme();
-
-    const observer = new MutationObserver((mutations) => {
-      mutations.forEach((mutation) => {
-        if (mutation.attributeName === 'class') {
-          checkTheme();
-        }
-      });
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.updateOptions({
+      readOnly,
+      lineNumbers: fill ? 'on' : 'off',
+      renderLineHighlight: fill ? 'all' : 'none',
+      folding: fill,
+      lineDecorationsWidth: fill ? 10 : 6,
     });
+  }, [readOnly, fill]);
 
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class'],
-    });
-
-    return () => observer.disconnect();
-  }, []);
-
-  // 同步只读状态
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    view.dispatch({
-      effects: readOnlyCompartment.current.reconfigure(EditorState.readOnly.of(readOnly)),
-    });
-  }, [readOnly]);
-
-  // 同步 schema / 列名 / 默认表（补全配置）
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    schemaRef.current = schema;
-    view.dispatch({
-      effects: sqlCompartment.current.reconfigure(buildSqlExtensions()),
-    });
-  }, [schema, defaultTable]);
-
-  // 列名加载完成后，聚焦时重新弹出补全（如已输入「手机」）
-  useEffect(() => {
-    if (columnNameHints.length === 0) return;
-    triggerCompletionIfFocused(editorRef.current);
-  }, [columnNameHints]);
-
-
+  const placeholderOverlay = !value ? (
+    <span
+      aria-hidden="true"
+      className={cn(
+        'pointer-events-none select-none absolute top-2 right-3 font-mono text-sm italic text-muted-foreground truncate',
+        fill ? 'left-12' : 'left-3'
+      )}
+    >
+      {placeholderText}
+    </span>
+  ) : null;
 
   if (fill) {
-    return <div ref={containerRef} className={cn('h-full min-h-0 overflow-hidden bg-background', className)} />;
+    return (
+      <div className={cn('relative h-full min-h-0 overflow-hidden bg-background', className)}>
+        <div ref={containerRef} className="h-full w-full" />
+        {placeholderOverlay}
+      </div>
+    );
   }
 
   return (
     <div
-      ref={containerRef}
       className={cn(
-        'border border-border rounded-md overflow-hidden',
+        'relative border border-border rounded-md overflow-hidden',
         isDarkMode ? 'bg-transparent' : 'bg-background',
         'focus-within:border-primary/60 focus-within:ring-2 focus-within:ring-primary/20',
         className
@@ -396,9 +310,21 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       style={{
         // 动态尺寸例外：高度由父组件传入，无法使用静态 Tailwind 类
         minHeight,
-        maxHeight
+        maxHeight,
       }}
-    />
+    >
+      <div
+        ref={containerRef}
+        className="w-full"
+        style={{
+          // 动态尺寸例外：确保非 fill 模式下容器具备有效高度
+          height: minHeight === '100%' ? '100%' : minHeight,
+          minHeight,
+          maxHeight,
+        }}
+      />
+      {placeholderOverlay}
+    </div>
   );
 };
 

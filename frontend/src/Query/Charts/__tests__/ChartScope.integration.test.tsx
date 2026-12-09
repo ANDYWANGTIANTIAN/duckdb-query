@@ -1,15 +1,162 @@
 /** Regression 2026-11-03: editor/system/server LIMIT provenance was lost before result chart aggregation. */
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { EditorView } from '@codemirror/view';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { QueryResponse } from '@/api';
 import type { TableSource } from '@/types/queryWorkspace';
 import { useQueryWorkspace } from '@/hooks/useQueryWorkspace';
 import { SQLQueryPanel } from '@/Query/SQLQuery/SQLQueryPanel';
 import { ResultPanel } from '@/Query/ResultPanel/ResultPanel';
+
+vi.mock('@/Query/SQLQuery/monacoSetup', () => {
+  const registeredLanguages: Array<{ id: string }> = [];
+
+  class StubRange {
+    startLineNumber: number;
+    startColumn: number;
+    endLineNumber: number;
+    endColumn: number;
+    constructor(sl: number, sc: number, el: number, ec: number) {
+      this.startLineNumber = sl;
+      this.startColumn = sc;
+      this.endLineNumber = el;
+      this.endColumn = ec;
+    }
+  }
+
+  type StubModel = {
+    getValue: () => string;
+    setValue: (next: string) => void;
+    getLineCount: () => number;
+    getLineMaxColumn: (lineNumber: number) => number;
+    dispose: () => void;
+    _attachTextarea: (textarea: HTMLTextAreaElement) => void;
+    _subscribe: (listener: () => void) => () => void;
+    _notifyInputChange: (nextValue: string) => void;
+  };
+
+  const createStubModel = (initialValue = ''): StubModel => {
+    let currentValue = initialValue;
+    let attachedTextarea: HTMLTextAreaElement | null = null;
+    const listeners = new Set<() => void>();
+
+    const notify = () => {
+      for (const listener of [...listeners]) {
+        listener();
+      }
+    };
+
+    return {
+      getValue: () => currentValue,
+      setValue: (next: string) => {
+        currentValue = next;
+        if (attachedTextarea && attachedTextarea.value !== next) {
+          attachedTextarea.value = next;
+        }
+        notify();
+      },
+      getLineCount: () => currentValue.split('\n').length,
+      getLineMaxColumn: (lineNumber: number) => {
+        const lines = currentValue.split('\n');
+        return (lines[lineNumber - 1] ?? '').length + 1;
+      },
+      dispose: () => {
+        listeners.clear();
+        attachedTextarea = null;
+      },
+      _attachTextarea: (textarea: HTMLTextAreaElement) => {
+        attachedTextarea = textarea;
+      },
+      _subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      },
+      _notifyInputChange: (nextValue: string) => {
+        if (nextValue === currentValue) return;
+        currentValue = nextValue;
+        notify();
+      },
+    };
+  };
+
+  const monacoStub = {
+    MarkerSeverity: { Error: 8 },
+    KeyMod: { CtrlCmd: 2048, WinCtrl: 256 },
+    KeyCode: { Enter: 3, F8: 66 },
+    Range: StubRange,
+    languages: {
+      getLanguages: () => registeredLanguages,
+      register: (lang: { id: string }) => {
+        registeredLanguages.push(lang);
+      },
+      setLanguageConfiguration: () => {},
+      setMonarchTokensProvider: () => {},
+    },
+    editor: {
+      defineTheme: () => {},
+      setTheme: () => {},
+      setModelMarkers: () => {},
+      createModel: (initialValue: string) => createStubModel(initialValue),
+      create: (
+        host: HTMLElement,
+        options?: { model?: StubModel; value?: string }
+      ) => {
+        const model = options?.model ?? createStubModel(options?.value ?? '');
+        const textarea = document.createElement('textarea');
+        textarea.setAttribute('aria-label', 'SQL editor');
+        textarea.value = model.getValue();
+        model._attachTextarea(textarea);
+
+        const handleInput = () => {
+          model._notifyInputChange(textarea.value);
+        };
+        textarea.addEventListener('input', handleInput);
+        textarea.addEventListener('change', handleInput);
+        host.appendChild(textarea);
+
+        const editorUnsubscribers = new Set<() => void>();
+
+        return {
+          addCommand: () => '',
+          onDidChangeModelContent: (listener: () => void) => {
+            const unsub = model._subscribe(listener);
+            editorUnsubscribers.add(unsub);
+            return {
+              dispose: () => {
+                unsub();
+                editorUnsubscribers.delete(unsub);
+              },
+            };
+          },
+          onDidContentSizeChange: () => ({ dispose: () => {} }),
+          getContentHeight: () => 120,
+          layout: () => {},
+          getSelection: () => null,
+          executeEdits: () => true,
+          focus: () => textarea.focus(),
+          updateOptions: () => {},
+          dispose: () => {
+            textarea.removeEventListener('input', handleInput);
+            textarea.removeEventListener('change', handleInput);
+            textarea.remove();
+            for (const unsub of [...editorUnsubscribers]) {
+              unsub();
+            }
+            editorUnsubscribers.clear();
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    getMonaco: () => monacoStub,
+  };
+});
 
 const api = vi.hoisted(() => ({ executeDuckDBSQL: vi.fn(), executeQuackQuery: vi.fn(), executeFederatedQuery: vi.fn(), runAgent: vi.fn() }));
 const settings = vi.hoisted(() => ({ retainQueryResults: false }));
@@ -98,10 +245,10 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
-describe('real CodeMirror → SQLQueryPanel → workspace → ResultPanel → chart scope', () => {
+describe('real Monaco SQLEditor → SQLQueryPanel → workspace → ResultPanel → chart scope', () => {
   it.each([false, true])('offers full scope for editor-added LIMIT and keeps the captured service (retain=%s)', async retain => {
-    const view = mount(sql, remote, retain);
-    expect(view.container.querySelector('.cm-content')).toHaveTextContent(sql);
+    mount(sql, remote, retain);
+    expect(screen.getByLabelText('SQL editor')).toHaveValue(sql);
     fireEvent.click(screen.getByRole('button', { name: 'query.execute' }));
     await waitFor(() => expect(api.executeQuackQuery).toHaveBeenCalledTimes(1));
     expect(api.executeQuackQuery.mock.calls[0].slice(0, 2)).toEqual([remote.connectionId, `${sql} LIMIT 2`]);
@@ -156,12 +303,13 @@ describe('real CodeMirror → SQLQueryPanel → workspace → ResultPanel → ch
   });
 
   /** Regression 2026-11-03: changing a displayed system limit must make it a business limit in charts too. */
-  it('keeps a limit edited in the actual CodeMirror draft as a business restriction', async () => {
-    const view = mount(sql, remote, false);
+  it('keeps a limit edited in the actual Monaco SQLEditor draft as a business restriction', async () => {
+    mount(sql, remote, false);
     fireEvent.click(screen.getByRole('button', { name: 'query.execute' }));
     await waitFor(() => expect(api.executeQuackQuery).toHaveBeenCalledTimes(1));
-    const editor = EditorView.findFromDOM(view.container.querySelector('.cm-content') as HTMLElement)!;
-    act(() => editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: `${sql} LIMIT 4` } }));
+    fireEvent.change(screen.getByLabelText('SQL editor'), {
+      target: { value: `${sql} LIMIT 4` },
+    });
     fireEvent.click(screen.getByRole('button', { name: 'query.execute' }));
     await waitFor(() => expect(api.executeQuackQuery).toHaveBeenCalledTimes(2));
     await countPreview();
