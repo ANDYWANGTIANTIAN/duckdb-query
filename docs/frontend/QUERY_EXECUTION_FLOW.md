@@ -102,31 +102,31 @@ export function generateExternalTableReference(table: SelectedTable): {
 
 ---
 
-## 数据流
+## 交互与数据流
 
-### 1. DuckDB 本地查询
+### 1. DuckDB 本地查询与表浏览（不覆盖编辑区）
 
 ```
-用户选择 DuckDB 表
+用户操作左侧表：
+  - 单击表名 → 选中表并在左侧底部打开「表详情」抽屉（字段 / 分区 / 详情，零全表扫描），不覆盖编辑区 SQL
+  - 悬停表行 → 点击右侧悬浮按钮一键复制 SELECT * FROM ... LIMIT N; 或 DDL
+  - 双击表名 / 右键「打开预览 SQL」→ 若当前 SQL 标签已有内容则新建标签填入，否则就地填入（均不自动执行）
     ↓
-前端生成 SQL: SELECT * FROM table_name LIMIT 10000
+用户编写或划选 SQL 后点击「执行」/「部分运行」（或 Ctrl/Cmd+Enter）
     ↓
-调用 executeDuckDBSQL(sql)
+调用 executeDuckDBSQL(sql)（分号分隔多语句按序串行调用，遇错或取消即停）
     ↓
 POST /api/duckdb/execute { sql, is_preview: true }
     ↓
-后端 DuckDB 直接执行
-    ↓
-返回结果
+结果写入底部「运行记录」列表与「结果 / 日志 / 概览」视图
 ```
 
 ### 2. 外部表查询（统一使用 ATTACH）
 
 ```
-用户选择外部表（如 MySQL 的 bschool_order）
+用户引用外部表（如 mysql_sorder.store_order.bschool_order）
     ↓
-前端生成 SQL: SELECT * FROM mysql_sorder.store_order.bschool_order LIMIT 10000
-前端生成 attachDatabase: { alias: 'mysql_sorder', connectionId: 'xxx' }
+前端按 AST/词法自动识别别名并生成 attachDatabases: [{ alias: 'mysql_sorder', connectionId: 'xxx' }]
     ↓
 调用 executeFederatedQuery({ sql, attachDatabases })
     ↓
@@ -141,7 +141,7 @@ POST /api/duckdb/federated-query {
   2. 在 DuckDB 中执行 SQL
   3. DETACH 外部数据库
     ↓
-返回结果
+返回结果并记入「运行记录」
 ```
 
 ---
@@ -150,15 +150,18 @@ POST /api/duckdb/federated-query {
 
 ### 前端执行链（`frontend/src/hooks/useQueryWorkspace.ts`）
 
-- `TableSource.type` 联合类型仅 **`'duckdb' | 'federated'`**（`types/queryWorkspace.ts`）；早期的 `'external'` 分支已删除。
-- 调用链：`handleQueryExecute`（薄封装）→ `executeQuery` → `runSqlQuery`（真正按 `source.type` 分支调 `executeDuckDBSQL` / `executeFederatedQuery`）。
-- **槽位化并发控制**：每个结果槽（单结果槽 / 每个保留的结果 Tab）由 `beginQueryExecution` 独立分配 `requestId` + `AbortController`；响应回来先查 `isStale`，**过期响应直接丢弃**（多标签页竞态修复）。
-- 结果面板支持多 Tab（`resultTabs` / `retainQueryResults`）；失败记录在 `lastFailure`，`retryLastFailure` 一键重跑。
+- `TableSource.type` 联合类型为 **`'duckdb' | 'federated' | 'quack'`**（`types/queryWorkspace.ts`）；早期的 `'external'` 分支已删除。
+- 调用链：`handleQueryExecute`（薄封装，支持 `propagateError` 与 `batch` 元信息）→ `executeQuery` → `runSqlQuery`（按 `source.type` 分支调 `executeDuckDBSQL` / `executeFederatedQuery` / `executeQuackQuery`）。
+- **划选「部分运行」与多语句串行执行**（`Query/SQLQuery/SQLQueryPanel.tsx` + `SQLEditor.tsx` + `sqlStatementAtCursor.ts`）：
+  - 编辑器有高亮选区时，工具栏主按钮自动切换为「部分运行」（同步提供选区附近悬浮运行按钮与右键菜单），下拉保留「运行全部语句」；`Ctrl/Cmd+Enter` 优先运行选区或光标所在子语句，且**绝不覆盖**编辑器完整脚本。
+  - 提交文本按分号（忽略字符串/注释/`$$` 块内分号）拆分后**串行执行**，每条语句带 `propagateError: true` 与 `batch: { batchId, statementIndex, statementTotal }`，遇首个错误（定位映射回编辑器绝对行列）或用户取消立即中止后续语句。
+- **槽位化并发控制**：每个结果槽（单结果槽 / 每条运行记录）由 `beginQueryExecution` 独立分配 `requestId` + `AbortController`；响应回来先查 `isStale`，**过期响应直接丢弃**（多记录并发刷新竞态修复）。
+- **列表式运行记录**（`DEFAULT_QUERY_RESULT_SETTINGS.retainQueryResults = true`，组件 `ResultPanel` 经 `ExecutionRecordsList` + `ExecutionLogView` + `ExecutionOverviewView` 渲染）：默认开启左侧可折叠「运行记录」栏（展示实时 `activeExecution` 进度、置顶与最新优先排序、搜索过滤、右键重跑/固定/清理）与右侧「结果 | 日志 | 概览」子视图；成功与失败均保留独立记录与日志，工作区级 `lastFailure` 仍支持 `retryLastFailure` 一键重跑。
 - 表预览（`QueryWorkspace.tsx` `handlePreview`）：`SELECT * FROM {qualifiedName} LIMIT {maxQueryRows}`——LIMIT 来自 `useAppConfig().maxQueryRows`（**不是**硬编码 10000），带 try/catch + `showErrorToast`。
 
 ### 同步查询取消（前后端全链路）
 
-- 前端每个同步请求带 `X-Request-ID` 头；取消时 `useQueryWorkspace.cancelQuery` 按槽位 `abort()` HTTP 请求，**并**调 `cancelSyncQuery(requestId)`（`queryApi.ts`）。
+- 前端每个同步请求带 `X-Request-ID` 头；取消时 `useQueryWorkspace.cancelQuery` 按槽位 `abort()` HTTP 请求，**并**调 `cancelSyncQuery(requestId)`（`queryApi.ts`）；多语句串行期间点取消同步置位 `serialCancelledRef` 阻断后续语句调度。
 - 后端 `POST /api/query/cancel/{request_id}`（`api/routers/query_cancel.py`）经 `connection_registry.interrupt(f"sync:{request_id}")` **真正中断**服务端正在执行的 DuckDB 连接——不只是断开 HTTP。
 - `/api/duckdb/execute` 与 `/api/duckdb/federated-query` 都以 `sync:{X-Request-ID}` 注册连接,取消对两者一致生效。
 
@@ -239,6 +242,7 @@ export function generateDatabaseAlias(connection: DatabaseConnection): string {
 
 ## 版本历史
 
+- **v2.5** (2026-12-09): 对齐工作台交互升级——点击表仅在左侧底部展开 `TableDetailDrawer`（零全表扫描，不覆盖 SQL）、悬停一键复制 SELECT/DDL、脏草稿双击新建 Tab；`TableSource.type` 补充 `'quack'`；补充划选「部分运行」与分号多语句串行执行；结果区改为默认开启的列表式「运行记录」（结果 / 日志 / 概览）
 - **v2.4** (2026-07-09): 「关键代码」改为结构描述+指针（旧代码块含已删除的 `'external'` 分支与硬编码 LIMIT）；新增同步取消全链路、槽位化竞态控制、联邦优化器/看门狗、异步结果表命名与 overwrite 守卫
 - **v2.3** (2026-06-02): 补充 AI 端点(契约 §9.2)、AI/LLM 配置、Demo(DuckDB-Wasm)旁路
 - **v2.2** (2026-05-21): 移除可视化构建器描述；补充透视 `pivot-query` 路径

@@ -73,10 +73,10 @@ The script supports configurable build-image mirrors; see the [configuration ref
 | Turn scattered files into queryable data | CSV / Excel / Parquet / JSON / JSONL import, table pasting, URL import, and server directory access |
 | Reconcile files against a business database | Cross-source joins with MySQL / PostgreSQL / SQLite / DuckDB / Oracle / Doris, with eligible remote filters optimized |
 | Run computations on remote DuckDB | Independent Quack connections, remote table/column browsing, service-bound read-only SQL tabs, cancellation, background tasks, export, and local saves |
-| Iterate on a query | SQL tabs, table and column completion, error locations, query history, and SQL bookmarks |
+| Iterate on a query | Multi-tab SQL editor, table/column completion, selection partial run, semicolon-separated serial execution, inline error diagnostics, query history, and SQL bookmarks |
 | Analyze without writing every query | Visual JOIN, set-operation, and pivot builders, including statistics without grouping fields, with generated SQL available to inspect |
 | Keep long queries running | Async tasks, moving active queries to the background, task search, cancellation, retry, and result viewing; moving a query does not run it again |
-| Understand and present results | Virtualized grid, column origins, JSON viewer, structure-based chart suggestions, explicit recalculation, and drill-down; charts default to the current SQL result |
+| Understand and present results | Collapsible list-style run history (Result / Log / Overview), virtualized grid, column origins, JSON viewer, structure-based chart suggestions, explicit recalculation, and drill-down |
 | Deliver the data | CSV / Excel / JSON / Parquet export, or save as a local DuckDB table |
 | Get AI assistance | Scoped data questions, schema and value inspection, read-only queries, SQL explanation and optimization, error repair, and chart suggestions |
 | Connect AI coding tools | An MCP server for Claude Code, Codex, Cursor, and other clients, with three permission modes |
@@ -91,11 +91,11 @@ Quack currently supports read-only SQL tabs. Visual JOIN, set operations, pivot,
 
 ### Oracle sources
 
-Install the community extension `oracle_scanner` in Extensions on desktop or Docker, then select Oracle under New Connection. Enter the host, port, service name, and a read-only account. Expand the schema and table to inspect its columns, or double-click a table to prepare preview SQL. The SQL workbench, JOIN, and export run DuckDB SQL, with connections originating from the DuckQuery backend. Unconstrained Oracle `NUMBER` values remain exact text and Oracle `DATE` retains its time. Cancellation discards the result and interrupts DuckDB. The in-flight Oracle call may continue until it returns.
+Install the community extension `oracle_scanner` in Extensions on desktop or Docker, then select Oracle under New Connection. Enter the host, port, service name, and a read-only account. Click a table to inspect columns, partitions, storage size, and DDL in the bottom detail drawer, or double-click a table to prepare preview SQL. The SQL workbench, JOIN, and export run DuckDB SQL, with connections originating from the DuckQuery backend. Unconstrained Oracle `NUMBER` values remain exact text and Oracle `DATE` retains its time. Cancellation discards the result and interrupts DuckDB. The in-flight Oracle call may continue until it returns.
 
 The current driver requires a `12C` password verifier. Oracle 11g accounts use older verifiers that this driver cannot authenticate. See the [oracle_scanner authentication notes](https://github.com/krokozyab/quack-oracle#oracle-offered-the--password-verifier-type-0x-for-this-account).
 
-Local DuckDB, existing database connections, and Quack tables all support arrow-based field/type expansion. Double-click a table or choose **Open preview SQL (100 rows)** from its context menu to fill SQL without executing it. Identical SQL already open for the same Quack service refocuses that tab; edited drafts are preserved. Explicitly creating a query still opens an independent tab.
+Local DuckDB and database-connection tables open a bottom Table Detail Drawer (Columns, Partitions, and Details with storage size & DDL; catalog-only zero scan) on click without overwriting the active SQL editor, and expose hover buttons to copy `SELECT` SQL or DDL; Quack tables retain tree-level expansion. Double-clicking a table or choosing **Open preview SQL (100 rows)** fills SQL without executing it (opening a new SQL tab when the active draft is non-empty); identical SQL already open for the same Quack service refocuses that tab while preserving edited drafts.
 
 ### Charts and AI Suggestions
 

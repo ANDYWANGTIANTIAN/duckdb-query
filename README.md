@@ -73,10 +73,10 @@ cd duckdb-query
 | 把散落的文件变成可查询的数据 | CSV / Excel / Parquet / JSON / JSONL 导入、表格粘贴、URL 导入、服务器目录读取 |
 | 核对文件与业务库 | 本地表与 MySQL / PostgreSQL / SQLite / DuckDB / Oracle / Doris 跨源关联，支持符合条件的远端筛选优化 |
 | 使用远程 DuckDB 计算 | 独立 Quack 服务连接、远程表与字段浏览、绑定服务的只读 SQL 标签；支持取消、转后台、导出与保存到本地 |
-| 反复调整一条查询 | 多标签 SQL 编辑器、表与字段补全、错误位置提示、查询历史、SQL 收藏夹 |
+| 反复调整一条查询 | 多标签 SQL 编辑器、表与字段补全、划选部分运行、分号多语句串行执行、错误定位提示、查询历史、SQL 收藏夹 |
 | 少写 SQL 完成分析 | 可视化关联查询、集合运算与透视表；支持不加分组字段直接统计，可查看生成的 SQL |
 | 让长查询继续跑 | 异步任务、执行中转后台、任务搜索、取消、重试与结果查看；转后台继续同一次查询，不重新执行 |
-| 看清结果并交付 | 虚拟滚动表格、列来源、JSON 查看、按结果结构推荐图表、显式重算与下钻；默认直接展示当前 SQL 结果 |
+| 看清结果并交付 | 可折叠列表式运行记录（结果 / 日志 / 概览）、虚拟滚动表格、列来源、JSON 查看、按结构推荐图表与下钻 |
 | 把结果带走 | CSV / Excel / JSON / Parquet 导出，或保存为 DuckDB 本地表 |
 | 让 AI 辅助查数 | 限定问数范围、查看结构与真实取值、只读查询、SQL 解释与优化、报错修复、图表建议 |
 | 接入 AI 编程工具 | MCP 服务，供 Claude Code、Codex、Cursor 等客户端使用，提供三种权限模式 |
@@ -91,11 +91,11 @@ cd duckdb-query
 
 ### Oracle 数据源
 
-在桌面或 Docker 的「扩展」安装社区扩展 `oracle_scanner`，再到「数据库连接 → 新建连接 → Oracle」填写主机、端口、Service Name 和只读账号。从左侧展开 Schema、表和字段，双击生成预览 SQL。SQL 工作台、JOIN 和导出使用 DuckDB SQL，连接由运行 DuckQuery 后端的机器发起。Oracle 无精度声明的 `NUMBER` 保留为文本，Oracle `DATE` 保留时间。取消请求会丢弃结果并中断 DuckDB，Oracle 端可能继续执行当前数据库调用。
+在桌面或 Docker 的「扩展」安装社区扩展 `oracle_scanner`，再到「数据库连接 → 新建连接 → Oracle」填写主机、端口、Service Name 和只读账号。点击表可在左侧底部查看表字段、分区、占用空间与 DDL，双击生成预览 SQL。SQL 工作台、JOIN 和导出使用 DuckDB SQL，连接由运行 DuckQuery 后端的机器发起。Oracle 无精度声明的 `NUMBER` 保留为文本，Oracle `DATE` 保留时间。取消请求会丢弃结果并中断 DuckDB，Oracle 端可能继续执行当前数据库调用。
 
 当前驱动需要账号使用 `12C` 密码验证格式。Oracle 11g 账号使用的旧验证格式无法通过该驱动登录。参见 [oracle_scanner 认证说明](https://github.com/krokozyab/quack-oracle#oracle-offered-the--password-verifier-type-0x-for-this-account)。
 
-DuckDB 本地表、原有数据库连接表和 Quack 表均可通过箭头展开字段与类型；双击表名或右键选择「打开预览 SQL（100 行）」只填入 SQL，不自动执行。同一服务的相同 Quack SQL 已打开时会切回已有页，已编辑的草稿不会被覆盖；显式新建查询仍创建独立标签。
+DuckDB 本地表与各类数据库连接表均支持点击在左侧底部「表详情」抽屉查看字段、分区、占用空间与建表 DDL（仅查目录元信息、零全表扫描，且不覆盖当前正在编辑的 SQL），并可在表行右侧悬浮一键复制 SELECT 语句或 DDL；Quack 表保留树形展开。双击表名或右键选择「打开预览 SQL（100 行）」只填入 SQL 且不自动执行（当前 SQL 标签已有内容时自动新建独立标签页）；同一服务的相同 Quack SQL 已打开时会切回已有页，已编辑草稿不会被覆盖。
 
 ### 图表与 AI 建议
 

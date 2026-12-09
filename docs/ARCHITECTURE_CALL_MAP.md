@@ -1,6 +1,6 @@
 # DuckQuery 全局架构调用图
 
-> **更新时间**：2026-05-21  
+> **更新时间**：2026-12-09  
 > **用途**：改入湖、查询、元数据、异步任务前先看本文链路；端点字段以 [`API_CONTRACT_FE_BE.md`](API_CONTRACT_FE_BE.md) 为准。  
 > **查询与导入路径**：见 [`frontend/QUERY_EXECUTION_FLOW.md`](frontend/QUERY_EXECUTION_FLOW.md)；URL 导入见本表 §5 与契约 §5。
 
@@ -67,8 +67,8 @@ flowchart TB
 | Ingestion | §3 | `file_ingestion_service` | `fileApi.ts`, `UploadPanel` |
 | QueryExecution | §4 | `duckdb_query`, `query_cancel` | `queryApi.ts`, `useQueryRunner` |
 | QueryAsync | §5 | `async_tasks`, `task_manager` | `asyncTaskApi.ts` |
-| Catalog | §6 | `datasources`, `database_tables`（canonical + legacy 别名） | `databaseSchemasApi`, `dataSourceApi`, `tableApi` |
-| DuckDBCatalog | §6.3 | `duckdb_query` | `tableApi`, `useDuckDBTables` |
+| Catalog | §6 | `datasources`, `database_tables`, `table_overview_service` | `databaseSchemasApi`, `dataSourceApi`, `tableApi`, `useTableOverview` |
+| DuckDBCatalog | §6 | `duckdb_query`, `table_overview_service` | `tableApi`, `useDuckDBTables`, `useTableOverview` |
 | 透视表 Pivot | §7 | `pivot_query` router + `pivot_query_generator` | `pivotQueryApi` |
 | SetOps | §7 | `set_operations` router | `setOperationsApi` |
 
@@ -141,15 +141,16 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-  SQLEditor[useSQLEditor]
+  SQLEditor[SQLQueryPanel / SQLEditor]
   JoinPanel[JoinQueryPanel]
   PivotPanel[PivotPanel]
-  QW[useQueryWorkspace]
+  QW[useQueryRunner / useQueryWorkspace]
 
-  SQLEditor --> QW
+  SQLEditor -->|选区部分运行 / 分号多语句串行| QW
   JoinPanel --> QW
   PivotPanel --> QW
-  QW --> queryApi[executeDuckDBSQL / executeFederatedQuery]
+  QW --> queryApi[executeDuckDBSQL / executeFederatedQuery / executeQuackQuery]
+  QW --> ResultPanel[ResultPanel / ExecutionRecordsList]
 ```
 
 详见 [`frontend/QUERY_EXECUTION_FLOW.md`](frontend/QUERY_EXECUTION_FLOW.md)。
@@ -187,7 +188,9 @@ sequenceDiagram
 |------|------|------|------|
 | Schema 列表 | `GET /api/datasources/databases/{id}/schemas` | `listConnectionSchemas` | canonical |
 | Schema 表 | `GET .../schemas/{schema}/tables` | `listSchemaTablesForConnection` | 推荐 |
-| 表详情 | `GET /api/datasources/databases/{id}/tables/detail` | `getExternalTableDetail` | canonical |
+| 表详情（兼容） | `GET /api/datasources/databases/{id}/tables/detail` | `getExternalTableDetail` | canonical |
+| DuckDB 表概览 | `GET /api/duckdb/tables/{name}/overview` | `getDuckDBTableOverview` / `useTableOverview` | 零全表扫描（`table_overview_service.py`）：字段/存储/Row Group/DDL |
+| 外部表概览 | `GET /api/datasources/databases/{id}/tables/overview` | `getExternalTableOverview` / `useTableOverview` | 零全表扫描（MySQL/PG/Doris/Oracle/SQLite/外部 DuckDB）：字段/分区/空间/DDL |
 | 统一列表 | `GET /api/datasources` | `listAllDataSources` | `datasources.py` |
 
 ---
@@ -205,11 +208,12 @@ sequenceDiagram
 
 ## 8. 缓存失效（入湖后）
 
-| 场景 | 函数 |
-|------|------|
-| 文件上传/URL/服务器 | `invalidateAfterFileUpload` |
-| 建表/删表 | `invalidateAfterTableCreate` / `Delete` |
-| 异步任务完成 | `invalidateAllDataCaches` |
+| 场景 | 函数 | 说明 |
+|------|------|------|
+| 文件上传/URL/服务器 | `invalidateAfterFileUpload` | 同步失效 `useDuckDBTables` / `useDataSources` / `useTableColumns` / `useTableOverview` |
+| 建表/删表 | `invalidateAfterTableCreate` / `Delete` | 同步失效 `useTableColumns` 与 `useTableOverview` |
+| 数据库连接变更 | `invalidateAfterDatabaseChange` | 同步失效连接列表、`useTableColumns` 与 `useTableOverview` |
+| 异步任务完成 | `invalidateAllDataCaches` | 全量失效目录、Schema 与表概览缓存 |
 
 定义于 [`frontend/src/utils/cacheInvalidation.ts`](../frontend/src/utils/cacheInvalidation.ts)。
 
