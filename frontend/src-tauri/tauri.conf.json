@@ -28,9 +28,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQwRDdERkEyMEJCQjVEQjgKUldTNFhic0xvdC9YMEtMY2dxRTlEYXRBVytObnFmaEZBWEcwQ2NRdS91TWlQL2k1SHo1djk1WVcK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA4MjhGRTlFRjU4OUJGMzMKUldRenY0bjFudjRvQ05IRHh1QU5LYW9kNy81dE9wU1RVc2Myc1UxTzViOWEyZU9QWWtkemlUa3cK",
       "endpoints": [
-        "https://github.com/Chenkeliang/duckdb-query/releases/latest/download/latest.json"
+        "https://github.com/ANDYWANGTIANTIAN/duckdb-query/releases/latest/download/latest.json"
       ]
     }
   },
