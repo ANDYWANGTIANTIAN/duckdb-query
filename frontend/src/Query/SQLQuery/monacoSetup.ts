@@ -18,7 +18,7 @@ import { registerDuckDBCompletionProvider } from './monacoDuckDBCompletion';
 import { registerDuckDBFormattingProviders } from './monacoDuckDBFormatter';
 import { registerDuckDBLanguage } from './monacoDuckDBLanguage';
 import { syncMonacoTheme } from './monacoDuckDBTheme';
-import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
+import { getSqlEditorIsDarkMode } from './useSqlEditorDarkMode';
 
 export type MonacoApi = typeof monaco;
 

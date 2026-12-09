@@ -1,17 +1,12 @@
 /**
  * SQL 语法高亮组件（只读）
- * 与 SQLEditor 共用 duckDBDialect + sqlEditorThemeExtensions
+ * 使用本地离线 Monaco Editor 的静态着色 API（monaco.editor.colorize）生成纯 DOM 高亮，
+ * 不创建重型编辑器实例，兼顾多卡片列表性能与 DuckDB 2.0 词法/双主题 100% 一致性。
  */
-import React, { useEffect, useRef } from 'react';
-import { EditorView } from '@codemirror/view';
-import { EditorState, Compartment } from '@codemirror/state';
-import { sql as sqlLang } from '@codemirror/lang-sql';
-import { duckDBDialect } from '@/Query/SQLQuery/sqlDialect';
-import {
-  getSqlEditorIsDarkMode,
-  sqlEditorThemeExtensions,
-} from '@/Query/SQLQuery/sqlEditorTheme';
-import { createSqlEditorLayoutTheme } from '@/Query/SQLQuery/sqlEditorLayoutTheme';
+import React, { useEffect, useState } from 'react';
+import { DUCKDB_MONACO_LANGUAGE_ID } from '@/Query/SQLQuery/monacoDuckDBLanguage';
+import { syncMonacoTheme } from '@/Query/SQLQuery/monacoDuckDBTheme';
+import { getMonaco } from '@/Query/SQLQuery/monacoSetup';
 import { useSqlEditorDarkMode } from '@/Query/SQLQuery/useSqlEditorDarkMode';
 import { cn } from '@/lib/utils';
 
@@ -36,100 +31,72 @@ export const SQLHighlight: React.FC<SQLHighlightProps> = ({
   scrollable = false,
   'data-testid': dataTestId,
 }) => {
-  const layoutOptions = compact
-    ? {
-        minHeight,
-        maxHeight,
-        fontSize: '12px',
-        contentPadding: '4px 0',
-        linePadding: '0 6px',
-      }
-    : { minHeight, maxHeight };
-  const containerRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<EditorView | null>(null);
-  const themeCompartment = useRef(new Compartment());
-  const layoutCompartment = useRef(new Compartment());
   const isDarkMode = useSqlEditorDarkMode();
+  const [highlightedHtml, setHighlightedHtml] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!containerRef.current) return;
+    let cancelled = false;
+    try {
+      const monaco = getMonaco();
+      syncMonacoTheme(monaco, isDarkMode);
 
-    const state = EditorState.create({
-      doc: sql,
-      extensions: [
-        EditorView.editable.of(false),
-        EditorView.lineWrapping,
-        layoutCompartment.current.of(createSqlEditorLayoutTheme(layoutOptions)),
-        sqlLang({
-          dialect: duckDBDialect,
-          upperCaseKeywords: true,
-        }),
-        themeCompartment.current.of(sqlEditorThemeExtensions(getSqlEditorIsDarkMode())),
-      ],
-    });
+      if (!sql) {
+        setHighlightedHtml('');
+        return;
+      }
 
-    const view = new EditorView({
-      state,
-      parent: containerRef.current,
-    });
-
-    editorRef.current = view;
+      void monaco.editor
+        .colorize(sql, DUCKDB_MONACO_LANGUAGE_ID, { tabSize: 2 })
+        .then((html) => {
+          if (!cancelled) {
+            setHighlightedHtml(html);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setHighlightedHtml(null);
+          }
+        });
+    } catch {
+      setHighlightedHtml(null);
+    }
 
     return () => {
-      view.destroy();
-      editorRef.current = null;
+      cancelled = true;
     };
-  }, []);
-
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    view.dispatch({
-      effects: layoutCompartment.current.reconfigure(
-        createSqlEditorLayoutTheme(layoutOptions)
-      ),
-    });
-  }, [minHeight, maxHeight, compact]);
-
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    const currentDoc = view.state.doc.toString();
-    if (currentDoc !== sql) {
-      view.dispatch({
-        changes: {
-          from: 0,
-          to: currentDoc.length,
-          insert: sql,
-        },
-      });
-    }
-  }, [sql]);
-
-  useEffect(() => {
-    const view = editorRef.current;
-    if (!view) return;
-
-    view.dispatch({
-      effects: themeCompartment.current.reconfigure(
-        sqlEditorThemeExtensions(isDarkMode)
-      ),
-    });
-  }, [isDarkMode]);
+  }, [sql, isDarkMode]);
 
   return (
     <div
-      ref={containerRef}
       data-testid={dataTestId}
       className={cn(
-        'border border-border rounded-lg h-full',
-        scrollable ? 'overflow-hidden pointer-events-auto' : 'overflow-hidden pointer-events-none',
+        'border border-border rounded-lg h-full text-foreground',
+        scrollable ? 'overflow-auto pointer-events-auto' : 'overflow-hidden pointer-events-none',
         isDarkMode ? 'bg-transparent' : 'bg-background',
         className
       )}
-    />
+      style={{ minHeight, maxHeight }}
+    >
+      {highlightedHtml !== null ? (
+        <pre
+          className={cn(
+            'm-0 font-mono whitespace-pre-wrap break-words leading-relaxed',
+            compact ? 'text-xs px-1.5 py-1' : 'text-sm px-2.5 py-2'
+          )}
+          // Monaco colorize() escapes user text internally and emits only token <span>/<br/> markup.
+          dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+        />
+      ) : (
+        <pre
+          className={cn(
+            'm-0 font-mono whitespace-pre-wrap break-words leading-relaxed',
+            compact ? 'text-xs px-1.5 py-1' : 'text-sm px-2.5 py-2'
+          )}
+        >
+          {sql}
+        </pre>
+      )}
+    </div>
   );
 };
 

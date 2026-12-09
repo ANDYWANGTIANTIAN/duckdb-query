@@ -21,6 +21,7 @@ type ThemeTokenDefaults = {
   mutedForeground: string;
   border: string;
   error: string;
+  success: string;
   synKeyword: string;
   synString: string;
   synNumber: string;
@@ -40,6 +41,7 @@ const LIGHT_HSL_FALLBACKS: ThemeTokenDefaults = {
   mutedForeground: '218.2 10.9% 39.6%',
   border: '214.3 15.9% 82.7%',
   error: '355.8 71.8% 47.3%',
+  success: '137.2 66% 30%',
   synKeyword: '228.2 58.6% 49.2%',
   synString: '122.3 45.3% 33.7%',
   synNumber: '26 90.5% 37.1%',
@@ -58,6 +60,7 @@ const DARK_HSL_FALLBACKS: ThemeTokenDefaults = {
   mutedForeground: '215.5 10.4% 58.4%',
   border: '217.5 15.1% 20.8%',
   error: '2.7 92.6% 62.9%',
+  success: '128.4 49.2% 48.6%',
   synKeyword: '226.6 100% 78%',
   synString: '124.2 46.4% 70%',
   synNumber: '27.9 79.2% 71.8%',
@@ -233,6 +236,10 @@ export function buildMonacoThemeData(
   const mutedForeground = resolveCssTokenHex('--muted-foreground', defaults.mutedForeground);
   const border = resolveCssTokenHex('--border', defaults.border);
   const errorColor = resolveCssTokenHex('--error', defaults.error);
+  const diffRemovedLineBg = resolveCssTokenHex('--error', defaults.error, 0.08);
+  const diffRemovedTextBg = resolveCssTokenHex('--error', defaults.error, 0.18);
+  const diffInsertedLineBg = resolveCssTokenHex('--success', defaults.success, 0.08);
+  const diffInsertedTextBg = resolveCssTokenHex('--success', defaults.success, 0.18);
   const transparent = parseHslTripletToHex('0 0% 0%', 0) ?? background;
 
   const synKeyword = stripLeadingHash(
@@ -303,6 +310,11 @@ export function buildMonacoThemeData(
       'editorSuggestWidget.selectedBackground': surfaceHover,
       'editorSuggestWidget.foreground': foreground,
       'editorSuggestWidget.highlightForeground': primary,
+      'diffEditor.removedLineBackground': diffRemovedLineBg,
+      'diffEditor.removedTextBackground': diffRemovedTextBg,
+      'diffEditor.insertedLineBackground': diffInsertedLineBg,
+      'diffEditor.insertedTextBackground': diffInsertedTextBg,
+      'diffEditor.border': border,
     },
   };
 }

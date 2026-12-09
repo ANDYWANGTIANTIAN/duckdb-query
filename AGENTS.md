@@ -12,7 +12,7 @@
 - 任何后端路由新增或变更，必须同步更新 `docs/API_CONTRACT_FE_BE.md` 并经 `frontend/src/api/index.ts` 统一导出。
 
 ### 编辑器与离线安全红线
-- **作用域隔离**：仅主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 使用 Monaco Editor；只读 SQL 预览组件（如 `frontend/src/components/SQLHighlight.tsx`）保持轻量 CodeMirror 6，**严禁引入 Monaco**。
+- **多实例轻量约束**：主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 使用 Monaco Editor 实例，AI 变更对比弹窗 `SQLChangePreviewDialog.tsx`（单实例）使用 `monaco.editor.createDiffEditor({ readOnly: true })`；只读高亮组件 `frontend/src/components/SQLHighlight.tsx`（用于历史/任务/指标卡等多实例列表）**必须使用纯静态 `monaco.editor.colorize()`**，严禁在列表卡片中实例化 `monaco.editor.create()`。已彻底移除 CodeMirror 6 依赖。
 - **100% 本地离线**：Monaco Editor 的所有静态资源与 Web Worker 必须由 Vite 本地 `?worker` 打包，**严禁引用任何外部 CDN**（`cdn.jsdelivr.net` / `unpkg.com` / `cdnjs.cloudflare.com` / `monaco-editor/min/vs`），确保审计现场完全断网可用；Tauri CSP 需保留 `worker-src 'self' blob:`。
 - **原生方言与补全**：词法高亮使用 `monacoDuckDBLanguage.ts` 中的轻量 DuckDB 2.0 Monarch 规则，禁止引入过时的 `monaco-sql-languages`；补全必须桥接后端 DuckDB 原生 `sql_auto_complete()`（`POST /api/duckdb/autocomplete`），而非前端正则硬编码。
 
@@ -29,7 +29,7 @@
 | 能力域 | 核心实现位置 | 关键特性 |
 |--------|--------------|----------|
 | **DuckDB 原生补全接口** | `api/routers/sql_autocomplete.py`、`api/core/services/sql_autocomplete_service.py` | 只读 `POST /api/duckdb/autocomplete`，安全调用 DuckDB 内置 `sql_auto_complete(?)` 并结合目录元数据返回候选项 |
-| **离线 Monaco 主编辑器** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步、Parser/Binder 错误坐标映射 `setModelMarkers` 红色波浪线 |
+| **离线 Monaco 全栈 SQL 渲染** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}`、`frontend/src/components/SQLHighlight.tsx`、`frontend/src/Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步、Parser/Binder 错误波浪线；只读卡片统一 `monaco.editor.colorize()`、AI Diff 统一 `createDiffEditor()`，已零 CodeMirror 依赖 |
 | **补全联调与 VS Code 交互** | `frontend/src/Query/SQLQuery/{monacoDuckDBCompletion.ts,monacoDuckDBFormatter.ts,sqlStatementAtCursor.ts}`、`frontend/src/api/queryApi.ts` | 防抖对接后端补全并融合本地表/列元数据；`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F`（`sql-formatter`）格式化、多光标编辑 |
 | **财务级 Excel 导出与离线打包** | `api/core/data/financial_excel_export.py`、`api/routers/query_export.py`、`api/routers/async_tasks.py`、`scripts/build-windows-offline.ps1`、`api/scripts/frozen_smoke.py` | `openpyxl` 流式导出（千分位金额、>15 位长编码/标识列强制 `@` 文本、CJK 自适应列宽、1,048,576 行前置拦截、多 Sheet 导出）；Windows x64 断网 NSIS 一键打包与冒烟验证 |
 
@@ -37,7 +37,7 @@
 
 # DuckQuery 项目 AGENT 规则（v4.1 · CPA Workbench）
 
-> **更新时间**：2026-12-09（v4.0 → v4.1：同步 CPA Workbench 四阶段改造落地现状、Monaco 离线编辑器架构、财务级 Excel 读写规范、DuckDB 2.0.0 GA 与 v2.3.0 路由清单）  
+> **更新时间**：2026-12-09（v4.0 → v4.1：同步 CPA Workbench 四阶段改造落地现状、Monaco 全栈离线编辑器架构、财务级 Excel 读写规范、DuckDB 2.0.0 GA 与 v2.3.0 路由清单）  
 > **适用范围**：全项目（前端、后端、MCP、测试、文档）  
 > **权威性**：本文件为唯一 AGENT 约束来源。  
 > **契约真相表**：`frontend/src/api/*` 在用路径、部署入口与字段语义见 [`docs/API_CONTRACT_FE_BE.md`](docs/API_CONTRACT_FE_BE.md)（与 §8 响应格式互补）。**改 API 时须先更新该表，再改后端与 `frontend/src/api/*`。**  
@@ -77,7 +77,7 @@
 |------|------|----------|
 | 前端框架 | React 18 + Vite 7 + TypeScript 5.9 | Node `>=24` |
 | UI 组件 | shadcn/ui + **Tailwind CSS v4** | v4 与 v3 语法有破坏性差异，写类名以 v4 为准 |
-| SQL 编辑器 | **Monaco Editor 0.58**（主编辑器，本地离线打包）+ **CodeMirror 6**（仅只读 `SQLHighlight.tsx`） | 见 §4.2.1；严禁外部 CDN |
+| SQL 编辑器 | **Monaco Editor 0.58**（全离线统一引擎：主编辑器 + `createDiffEditor` + `colorize` 静态只读高亮） | 见 §4.2.1；严禁外部 CDN，已彻底移除 CodeMirror 6 |
 | 状态/数据 | TanStack Query 5.x + React Hooks | |
 | 表格/图表 | TanStack Table 8（DataGrid）+ ChartView（结果区图表、点击下钻） | |
 | 桌面壳 | Tauri 2.x（`@tauri-apps/api` ^2.11） | `frontend/src-tauri/`（含 `tauri.offline.conf.json`） |
@@ -155,9 +155,8 @@ duckdb-query/
 | `frontend/src/utils/cacheInvalidation.ts` | 缓存失效工具（§4.5） |
 | `frontend/src/utils/sqlLiteral.ts` | SQL 字符串字面量转义（`sqlStringLiteral`），**禁止再手写 replace** |
 | `frontend/src/Query/SQLQuery/monacoSetup.ts` | **本地离线 Monaco Editor 唯一初始化入口**（`editor.worker?worker`、语言/补全/格式化/主题注册） |
-| `frontend/src/Query/SQLQuery/monacoDuckDB{Language,Theme,Completion,Formatter}.ts` + `monacoDiagnostics.ts` + `sqlStatementAtCursor.ts` | DuckDB 2.0 Monarch 词法高亮、亮/暗主题、原生补全联调、DataGrip 风格格式化、诊断波浪线与光标语句提取 |
-| `frontend/src/Query/SQLQuery/sqlDialect.ts` | 只读预览 `SQLHighlight` 使用的 CodeMirror 6 DuckDB 方言入口 |
-| `frontend/src/components/SQLHighlight.tsx` | 轻量只读 SQL 高亮（CodeMirror 6，严禁引入 Monaco） |
+| `frontend/src/Query/SQLQuery/monacoDuckDB{Language,Theme,Completion,Formatter}.ts` + `monacoDiagnostics.ts` + `sqlStatementAtCursor.ts` | DuckDB 2.0 Monarch 词法高亮、亮/暗主题（含 Diff 配色）、原生补全联调、DataGrip 风格格式化、诊断波浪线与光标语句提取 |
+| `frontend/src/components/SQLHighlight.tsx` | 轻量只读 SQL 高亮（`monaco.editor.colorize()` 纯静态 DOM，禁止实例化 `editor.create()`） |
 | `api/routers/sql_autocomplete.py` + `api/core/services/sql_autocomplete_service.py` | 只读 DuckDB 原生 `sql_auto_complete(?)` 补全接口与服务 |
 | `api/core/data/ingestion_precision.py` | 财务导入防失真（禁升 `DOUBLE`、标识列与长数字串强制 `VARCHAR` 保留前导零） |
 | `api/core/data/financial_excel_export.py` | CPA 财务级 `openpyxl` 流式 `.xlsx` 导出（千分位、长编码 `@` 文本、自适应列宽、1,048,576 行拦截、多 Sheet） |
@@ -272,18 +271,19 @@ cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdater
 // ❌ import { getTables } from '@/api/tableApi';   ❌ fetch('/api/duckdb/tables')
 ```
 
-### 4.2.1 SQL 编辑器（主编辑器 Monaco Editor + 只读预览 CodeMirror 6）
+### 4.2.1 SQL 编辑器与只读高亮（全离线统一 Monaco Editor 0.58）
 
-| 角色 | 组件 / 模块 | 引擎 | 说明 |
-|------|-------------|------|------|
-| 主 SQL 编辑器 | `Query/SQLQuery/SQLEditor.tsx` | **Monaco Editor 0.58**（离线） | 工作台主 SQL 输入，经 `monacoSetup.ts` 单例初始化，Vite `?worker` 打包 `editor.worker` |
-| 词法与主题 | `monacoDuckDBLanguage.ts` + `monacoDuckDBTheme.ts` | Monaco Monarch | DuckDB 2.0 轻量词法规则与亮/暗双主题同步（禁引 `monaco-sql-languages`） |
+| 角色 | 组件 / 模块 | 渲染方式 | 说明 |
+|------|-------------|----------|------|
+| 主 SQL 编辑器 | `Query/SQLQuery/SQLEditor.tsx` | `monaco.editor.create()` | 工作台主 SQL 输入，经 `monacoSetup.ts` 单例初始化，Vite `?worker` 打包 `editor.worker` |
+| AI 变更对比 | `Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | `monaco.editor.createDiffEditor({ readOnly: true })` | 单实例只读左右 Diff，复用 DuckDB 2.0 词法与亮/暗双主题 |
+| 只读高亮预览 | `components/SQLHighlight.tsx` | `monaco.editor.colorize()`（纯静态 DOM） | 历史、任务、指标卡、JOIN/透视/集合 SQL 只读预览；**不创建编辑器实例**，严禁在列表卡片中实例化 `monaco.editor.create()` |
+| 词法与主题 | `monacoDuckDBLanguage.ts` + `monacoDuckDBTheme.ts` | Monaco Monarch | DuckDB 2.0 轻量词法规则与亮/暗双主题（含 Diff 配色）统一供三处复用（禁引 `monaco-sql-languages`） |
 | 补全与格式化 | `monacoDuckDBCompletion.ts` + `monacoDuckDBFormatter.ts` + `sqlStatementAtCursor.ts` | Monaco Provider | 防抖桥接 `POST /api/duckdb/autocomplete`（`sql_auto_complete()`）并结合本地元数据展示列类型；`Shift + Alt + F` 调用 `formatSQLDataGrip`（`sql-formatter`）；`Ctrl/Cmd + Enter` 执行光标处或选中语句；支持多光标编辑 |
 | 诊断波浪线 | `monacoDiagnostics.ts` | Monaco Markers | 将后端 Parser/Binder 错误坐标映射至 `setModelMarkers` 红色波浪线 |
-| 只读预览 | `components/SQLHighlight.tsx` + `Query/SQLQuery/sqlDialect.ts` | **CodeMirror 6**（轻量） | 历史、JOIN/透视/集合 SQL 只读预览；**严禁引入 Monaco** |
 
-- **离线红线**：严禁在 Monaco 配置中引用外部 CDN；只加载 Monaco 核心编辑特性，不加载 70+ 无关语言 Worker。
-- 只读 SQL 展示优先 `SQLHighlight`（使用 `duckDBDialect`，❌ 禁止 `StandardSQL.spec.keywords` 拼接），避免无高亮的 `<pre className="font-mono">`。
+- **离线红线**：严禁在 Monaco 配置中引用外部 CDN；只加载 Monaco 核心编辑特性，不加载 70+ 无关语言 Worker；已彻底移除 CodeMirror 6 依赖。
+- 只读 SQL 展示优先 `SQLHighlight`，避免无高亮的 `<pre className="font-mono">`。
 
 ### 4.3 TypeScript 与表单
 - Props 必须定义接口/类型；禁止滥用 `any`。
@@ -454,7 +454,7 @@ return error_json_response(status_code=400, code="VALIDATION_ERROR", message="..
 - [ ] 仅 shadcn/ui + Tailwind v4 标准类；图标 lucide-react；无硬编码颜色 / arbitrary values / `!important`
 - [ ] 服务端数据经 TanStack Query；本后端请求经 `@/api`（新模块已入 barrel）
 - [ ] Mutation 后调用缓存刷新；用户文案走 i18n（zh/en 成对）
-- [ ] 离线与编辑器隔离：`SQLEditor` 保持纯本地 Monaco 打包、零外部 CDN；只读 SQL 预览不引入 Monaco
+- [ ] 离线与多实例轻量：`SQLEditor` 保持纯本地 Monaco 打包、零外部 CDN；只读列表 `SQLHighlight` 走 `monaco.editor.colorize()` 不实例化编辑器
 - [ ] `npm run lint`、`npx tsc --noEmit`、`npm run test`、`npm run build` 全过
 
 ### 后端 / MCP

@@ -1,7 +1,7 @@
 /**
  * DuckDB 2.0 Monarch 词法高亮与语言配置。
  * 词表覆盖 PostgreSQL/ANSI SQL 基础关键字与 DuckDB 2.0 专属语法、类型及内置函数，
- * 并保持只读预览 SQLHighlight.tsx 与 CodeMirror 方言完全解耦。
+ * 供主编辑器 SQLEditor、只读静态高亮 SQLHighlight（colorize）与 AI Diff 弹窗统一复用。
  */
 import type * as Monaco from 'monaco-editor/editor/editor.api';
 

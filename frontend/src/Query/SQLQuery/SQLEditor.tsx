@@ -17,9 +17,8 @@ import {
 import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
 import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
 import { getMonaco } from './monacoSetup';
-import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
 import { extractSqlToExecute, type SQLExecuteRequest } from './sqlStatementAtCursor';
-import { useSqlEditorDarkMode } from './useSqlEditorDarkMode';
+import { getSqlEditorIsDarkMode, useSqlEditorDarkMode } from './useSqlEditorDarkMode';
 
 export type { SQLErrorDiagnostic, SQLExecuteRequest, MonacoCompletionColumnMeta };
 

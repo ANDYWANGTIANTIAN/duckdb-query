@@ -1,5 +1,11 @@
 import { useEffect, useState } from 'react';
-import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
+
+export function getSqlEditorIsDarkMode(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    document.documentElement.classList.contains('dark')
+  );
+}
 
 /** 与 document.documentElement.dark 同步，用于编辑器外壳样式 */
 export function useSqlEditorDarkMode(): boolean {

@@ -45,9 +45,6 @@ export default defineConfig({
             if (id.includes("monaco-editor")) {
               return "monaco";
             }
-            if (id.includes("codemirror")) {
-              return "codemirror";
-            }
             if (id.includes("lucide-react")) {
               return "icons";
             }
