@@ -17,6 +17,7 @@
 | 文件 | 主要端点 | 前端 API |
 |------|----------|----------|
 | `duckdb_query.py` | `/api/duckdb/execute`、`/federated-query`、`/tables/*` | `queryApi.ts`、`tableApi.ts` |
+| `sql_autocomplete.py` | `/api/duckdb/autocomplete` | （Phase 3 接入） |
 | `join_query.py` | `/api/query`（JOIN）、`/api/save_query_to_duckdb` | JOIN 工作台、`saveQueryToDuckDB` |
 | `pivot_query.py` | `/api/pivot-query/*` | `pivotQueryApi.ts` |
 | `set_operations.py` | `/api/set-operations/*`（`with_duckdb_connection`） | `setOperationsApi.ts` |

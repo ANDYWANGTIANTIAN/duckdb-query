@@ -12,6 +12,7 @@ REQUIRED_PATHS = [
     "/api/datasources",
     "/api/upload",
     "/api/duckdb/execute",
+    "/api/duckdb/autocomplete",
     "/api/duckdb/federated-query",
     "/api/query",
     "/api/pivot-query/generate",

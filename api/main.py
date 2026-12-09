@@ -35,6 +35,7 @@ from routers import (
     quack,  # Isolated remote DuckDB service and query endpoints.
     duckdb_extensions,  # DuckDB 扩展管理：/api/duckdb/extensions/*
     column_analysis,  # /api/columns/infer-cast
+    sql_autocomplete,  # DuckDB 原生 SQL 补全：/api/duckdb/autocomplete
 )
 from routers import config_api
 from routers import ai as ai_router
@@ -158,6 +159,7 @@ app.add_middleware(RequestIdMiddleware)
 app.include_router(datasources.router)
 app.include_router(file_ingestion.router)
 app.include_router(duckdb_query.router)
+app.include_router(sql_autocomplete.router)
 app.include_router(join_query.router)
 app.include_router(pivot_query.router)
 app.include_router(set_operations.router)
