@@ -2,10 +2,11 @@ name: Tests
 
 on:
   workflow_call:
+  workflow_dispatch: {}
   push:
-    branches: [main, develop]
+    branches: [main, develop, cpa-workbench]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, cpa-workbench]
 
 jobs:
   backend-test:
