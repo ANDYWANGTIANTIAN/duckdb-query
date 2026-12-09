@@ -342,3 +342,82 @@ export async function cancelSyncQuery(requestId: string): Promise<void> {
         throw handleApiError(error as never, '取消查询失败');
     }
 }
+
+// ==================== DuckDB SQL Autocomplete ====================
+
+export interface SQLAutocompleteColumnPreview {
+    name: string;
+    type: string;
+}
+
+export interface SQLAutocompleteSuggestion {
+    suggestion: string;
+    suggestion_start: number;
+    suggestion_type?: string | null;
+    extra_char: string;
+    score?: number | null;
+    detail?: string;
+    table_name?: string;
+    data_type?: string;
+    columns?: SQLAutocompleteColumnPreview[];
+}
+
+export interface SQLAutocompleteResponse {
+    items: SQLAutocompleteSuggestion[];
+    total: number;
+    cursor_offset: number;
+    available: boolean;
+}
+
+export interface SQLAutocompleteRequestOptions {
+    sql: string;
+    cursorOffset?: number;
+    limit?: number;
+    signal?: AbortSignal;
+}
+
+/**
+ * Fetch read-only DuckDB native SQL syntax & catalog metadata completions.
+ */
+export async function autocompleteDuckDBSQL(
+    options: SQLAutocompleteRequestOptions
+): Promise<SQLAutocompleteResponse> {
+    const { sql, cursorOffset, limit, signal } = options;
+
+    if (IS_DEMO) {
+        return {
+            items: [],
+            total: 0,
+            cursor_offset: cursorOffset ?? sql.length,
+            available: false,
+        };
+    }
+
+    const payload: Record<string, unknown> = { sql };
+    if (cursorOffset !== undefined) {
+        payload.cursor_offset = cursorOffset;
+    }
+    if (limit !== undefined) {
+        payload.limit = limit;
+    }
+
+    const response = await apiClient.post(
+        '/api/duckdb/autocomplete',
+        payload,
+        signal ? { signal } : undefined
+    );
+    const normalized = normalizeResponse<Partial<SQLAutocompleteResponse>>(response);
+    const data = normalized.data ?? {};
+    const items = Array.isArray(data.items) ? data.items : [];
+
+    return {
+        items,
+        total: typeof data.total === 'number' ? data.total : items.length,
+        cursor_offset:
+            typeof data.cursor_offset === 'number'
+                ? data.cursor_offset
+                : (cursorOffset ?? sql.length),
+        available: Boolean(data.available),
+    };
+}
+

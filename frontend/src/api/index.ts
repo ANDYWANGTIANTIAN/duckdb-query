@@ -44,12 +44,17 @@ export {
     executeFederatedQuery,
     saveQueryToDuckDB,
     cancelSyncQuery,
+    autocompleteDuckDBSQL,
     parseFederatedQueryError,
     toAttachDatabasesPayload,
     type ExecuteQueryOptions,
     type FederatedQueryOptions,
     type FederatedQueryError,
     type AttachDatabasePayload,
+    type SQLAutocompleteColumnPreview,
+    type SQLAutocompleteSuggestion,
+    type SQLAutocompleteResponse,
+    type SQLAutocompleteRequestOptions,
 } from './queryApi';
 
 // ==================== Join Query API ====================

@@ -85,8 +85,8 @@ vi.mock('@/Query/SQLQuery/monacoSetup', () => {
 
   const monacoStub = {
     MarkerSeverity: { Error: 8 },
-    KeyMod: { CtrlCmd: 2048, WinCtrl: 256 },
-    KeyCode: { Enter: 3, F8: 66 },
+    KeyMod: { CtrlCmd: 2048, WinCtrl: 256, Alt: 512, Shift: 1024 },
+    KeyCode: { Enter: 3, KeyF: 36, F8: 66 },
     Range: StubRange,
     languages: {
       getLanguages: () => registeredLanguages,

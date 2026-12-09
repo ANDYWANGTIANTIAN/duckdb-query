@@ -14,6 +14,8 @@ import 'monaco-editor/editor/common/standaloneStrings';
 import * as monaco from 'monaco-editor/editor/editor.api';
 import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 
+import { registerDuckDBCompletionProvider } from './monacoDuckDBCompletion';
+import { registerDuckDBFormattingProviders } from './monacoDuckDBFormatter';
 import { registerDuckDBLanguage } from './monacoDuckDBLanguage';
 import { syncMonacoTheme } from './monacoDuckDBTheme';
 import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
@@ -39,6 +41,8 @@ export function getMonaco(): MonacoApi {
   if (!initialized) {
     ensureMonacoEnvironment();
     registerDuckDBLanguage(monaco);
+    registerDuckDBCompletionProvider(monaco);
+    registerDuckDBFormattingProviders(monaco);
     syncMonacoTheme(monaco, getSqlEditorIsDarkMode());
     initialized = true;
   }

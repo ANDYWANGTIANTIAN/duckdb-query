@@ -677,7 +677,7 @@
       "asyncExecute": "异步执行",
       "asyncExecuteHint": "后台执行，结果保存到表",
       "format": "格式化",
-      "formatTooltip": "格式化 SQL",
+      "formatTooltip": "格式化 SQL (Shift+Alt+F)",
       "save": "保存",
       "saveTooltip": "保存查询",
       "history": "查询历史",

@@ -78,15 +78,34 @@ vi.mock('../SQLEditor', () => ({
   SQLEditor: ({
     value,
     onChange,
+    onExecute,
     diagnostic,
   }: {
     value: string;
     onChange: (value: string) => void;
+    onExecute?: (request?: { sql: string; isPartial: boolean; startLineNumber: number; startColumn: number }) => void;
     diagnostic?: { line: number; column: number; message: string } | null;
   }) => (
     <>
       <div data-testid="sql-value">{value}</div>
-      {diagnostic && <div data-testid="sql-diagnostic">{diagnostic.message}</div>}
+      {diagnostic && (
+        <div data-testid="sql-diagnostic" data-diagnostic-line={String(diagnostic.line)}>
+          {diagnostic.message}
+        </div>
+      )}
+      <button
+        type="button"
+        onClick={() =>
+          onExecute?.({
+            sql: 'SELECT broken_col FROM orders',
+            isPartial: true,
+            startLineNumber: 2,
+            startColumn: 1,
+          })
+        }
+      >
+        execute-partial
+      </button>
       <textarea
         aria-label="sql-editor"
         value={value}
@@ -414,4 +433,27 @@ it('binds remote catalog SQL to its service and preserves base SQL', async () =>
   await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(1));
   expect(onExecute.mock.calls[0][1]).toEqual(source);
   expect(onExecute.mock.calls[0][2]?.baseSql).toBe('SELECT * FROM analytics.main.orders');
+});
+
+it('executes selected/current sub-statement without overwriting multi-statement editor text and shifts error line', async () => {
+  const fullScript = 'SELECT 1;\nSELECT broken_col FROM orders;';
+  const error = Object.assign(new Error('Column broken_col not found'), {
+    details: { sql_location: { line: 1, column: 8, end_column: 18 } },
+  });
+  const onExecute = vi.fn().mockRejectedValue(error);
+
+  renderPanel({ initialSQL: fullScript, onExecute });
+
+  fireEvent.click(screen.getByRole('button', { name: 'execute-partial' }));
+
+  await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(1));
+  expect(onExecute.mock.calls[0][0]).toBe('SELECT broken_col FROM orders LIMIT 10000');
+  expect(onExecute.mock.calls[0][2]?.baseSql).toBe('SELECT broken_col FROM orders');
+  // Full multi-statement editor script remains preserved untouched
+  expect(screen.getByTestId('sql-value')).toHaveTextContent('SELECT 1;');
+  expect(screen.getByTestId('sql-value')).toHaveTextContent('SELECT broken_col FROM orders;');
+  // Line 1 of the sub-statement executed from line 2 maps back to line 2
+  const diag = await screen.findByTestId('sql-diagnostic');
+  expect(diag).toHaveTextContent('Column broken_col not found');
+  expect(diag).toHaveAttribute('data-diagnostic-line', '2');
 });

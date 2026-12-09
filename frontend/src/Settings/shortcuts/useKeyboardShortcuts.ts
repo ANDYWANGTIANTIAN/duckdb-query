@@ -46,16 +46,28 @@ export function useKeyboardShortcuts(
     // Skip if disabled or still loading
     if (!enabled || isLoading) return;
     
-    // Protect focused text input; the AI action may also be used while editing SQL.
-    const target = event.target as HTMLElement;
+    // Protect focused text input (including Monaco EditContext surfaces); the AI action may also be used while editing SQL.
+    const target = event.target as (HTMLElement & { editContext?: unknown }) | null;
+    if (!target) return;
+    const inSqlEditor = !!target.closest?.('.cm-editor, .monaco-editor');
+    const isMonacoEditContext = inSqlEditor && (
+      target.classList?.contains('native-edit-context') ||
+      target.getAttribute?.('role') === 'textbox' ||
+      Boolean(target.editContext)
+    );
     const isInputFocused = (
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) &&
+      (
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable ||
+        isMonacoEditContext
+      ) &&
       document.activeElement === target
     );
-    
+
     const isAiEditorShortcut = isInputFocused &&
       (event.metaKey || event.ctrlKey || event.altKey) &&
-      !!target.closest('.cm-editor, .monaco-editor');
+      inSqlEditor;
     
     // Check each shortcut
     for (const [actionId, config] of Object.entries(shortcuts)) {

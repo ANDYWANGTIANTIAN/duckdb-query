@@ -677,7 +677,7 @@
       "asyncExecute": "Async Execute",
       "asyncExecuteHint": "Run in background, save results to table",
       "format": "Format",
-      "formatTooltip": "Format SQL",
+      "formatTooltip": "Format SQL (Shift+Alt+F)",
       "save": "Save",
       "saveTooltip": "Save query",
       "history": "Query History",

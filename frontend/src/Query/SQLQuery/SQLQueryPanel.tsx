@@ -8,7 +8,7 @@
 import React, { useState, useCallback, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle } from 'lucide-react';
-import { SQLEditor, type SQLEditorApi, type SQLErrorDiagnostic } from './SQLEditor';
+import { SQLEditor, type SQLEditorApi, type SQLErrorDiagnostic, type SQLExecuteRequest } from './SQLEditor';
 import { SQLToolbar } from './SQLToolbar';
 import { useSQLEditor } from './hooks/useSQLEditor';
 import { useDuckDBTables } from '@/hooks/useDuckDBTables';
@@ -279,7 +279,11 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     () => duckdbTables.map((t) => t.name),
     [duckdbTables]
   );
-  const { columnMap: autocompleteColumns, flatColumnNames } = useSqlColumnAutocomplete({
+  const {
+    columnMap: autocompleteColumns,
+    columnDetails: autocompleteColumnDetails = {},
+    flatColumnNames,
+  } = useSqlColumnAutocomplete({
     sql,
     selectedTables,
     duckdbTableNames: duckdbTableNameList,
@@ -496,16 +500,18 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     return 'duckdb' as const;
   }, [requiresFederatedQuery, attachDatabases.length, tableSourceInfo.isExternal]);
 
-  // 执行 SQL - 优先使用统一的 onExecute，支持外部数据源和联邦查询
-  const handleExecute = useCallback(async () => {
-    if (!sql.trim()) return;
+  // 执行 SQL - 支持整篇执行或编辑器选中/当前语句局部执行
+  const executeSQL = useCallback(async (override?: SQLExecuteRequest) => {
+    const isPartial = Boolean(override?.isPartial && override.sql.trim());
+    const targetSql = isPartial && override ? override.sql : sql;
+    if (!targetSql.trim()) return;
 
-    // The toolbar is debounced; execution must bind the current editor text.
-    const localAliases = extractSqlAttachedAliases(sql);
+    // The toolbar is debounced; execution must bind the target SQL statement.
+    const localAliases = extractSqlAttachedAliases(targetSql);
     const detected = isQuack ? { attachDatabases: [], unrecognizedPrefixes: [] } : buildAttachDatabasesFromParsedRefs(
-      parseSQLTableReferences(sql).filter((ref) => !ref.prefix || !localAliases.has(ref.prefix.toLowerCase())),
+      parseSQLTableReferences(targetSql).filter((ref) => !ref.prefix || !localAliases.has(ref.prefix.toLowerCase())),
       availableConnections,
-      extractSQLQueryAliases(sql).filter((alias) => !localAliases.has(alias.toLowerCase())),
+      extractSQLQueryAliases(targetSql).filter((alias) => !localAliases.has(alias.toLowerCase())),
     );
     const currentAttachments = mergeAttachDatabases(extractAttachDatabases(selectedTables), detected.attachDatabases, manualDatabases);
 
@@ -519,7 +525,7 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     if (tableSourceInfo.hasMixedSources && !currentAttachments.requiresFederatedQuery) {
       onExecuteError?.(
         new Error('不能在同一查询中混合 DuckDB 表和外部数据库表，请先将外部表导入到 DuckDB'),
-        sql
+        targetSql
       );
       return;
     }
@@ -527,9 +533,11 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     if (onExecute) {
       // 使用统一的执行入口，传递数据源信息
       setIsExecuting(true);
-      // 智能处理 LIMIT：前端显示限制，保留用户原始 SQL
-      const { displaySql, baseSql, systemLimitApplied } = applyDisplayLimit(sql);
-      if (systemLimitApplied) {
+      // 智能处理 LIMIT：前端显示限制，保留用户原始 SQL；局部执行时不改写整篇编辑器文本
+      const { displaySql, baseSql, systemLimitApplied } = applyDisplayLimit(targetSql);
+      if (isPartial) {
+        setSystemLimitedSql(null);
+      } else if (systemLimitApplied) {
         setSystemLimitedSql({ displaySql, baseSql });
         if (displaySql !== sql.trim()) {
           invalidateSqlDiagnostic();
@@ -571,7 +579,23 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
           executionRevision === sqlRevisionRef.current &&
           executionId === latestExecutionRef.current
         ) {
-          setSqlDiagnostic(diagnosticFromApiError(err));
+          const rawDiagnostic = diagnosticFromApiError(err);
+          if (rawDiagnostic && isPartial && override) {
+            const lineShift = Math.max(0, override.startLineNumber - 1);
+            const colShift =
+              rawDiagnostic.line === 1 ? Math.max(0, override.startColumn - 1) : 0;
+            setSqlDiagnostic({
+              ...rawDiagnostic,
+              line: rawDiagnostic.line + lineShift,
+              column: rawDiagnostic.column + colShift,
+              endColumn:
+                rawDiagnostic.endColumn !== undefined
+                  ? rawDiagnostic.endColumn + colShift
+                  : undefined,
+            });
+          } else {
+            setSqlDiagnostic(rawDiagnostic);
+          }
         }
         console.error('SQL execution failed:', err);
         addToHistory({
@@ -591,6 +615,17 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
   }, [sql, onExecute, execute, onExecuteError, tableSourceInfo, applyDisplayLimit,
     availableConnections, selectedTables, manualDatabases, dismissedWarning, addToHistory,
     invalidateSqlDiagnostic, setSQL, isQuack, executionSource]);
+
+  const handleExecute = useCallback(() => {
+    void executeSQL();
+  }, [executeSQL]);
+
+  const handleEditorExecute = useCallback(
+    (request?: SQLExecuteRequest) => {
+      void executeSQL(request);
+    },
+    [executeSQL]
+  );
 
   // 处理忽略未识别前缀并执行
   const handleIgnoreAndExecute = useCallback(() => {
@@ -709,14 +744,17 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
           apiRef={editorApiRef}
           value={sql}
           onChange={handleSQLChange}
-          onExecute={handleExecute}
+          onExecute={handleEditorExecute}
+          onFormat={handleFormat}
           placeholder={t('query.sql.placeholder')}
           minHeight={editorMinHeight}
           maxHeight={editorMaxHeight}
           tables={isQuack ? [] : autocompleteTables}
           columns={isQuack ? {} : autocompleteColumns}
+          columnDetails={isQuack ? {} : autocompleteColumnDetails}
           columnNameHints={isQuack ? [] : flatColumnNames}
           defaultTable={completionDefaultTable}
+          enableRemoteAutocomplete={!isQuack}
           diagnostic={sqlDiagnostic}
           autoFocus
         />

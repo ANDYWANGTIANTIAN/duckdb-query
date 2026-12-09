@@ -9,13 +9,19 @@ import type * as Monaco from 'monaco-editor/editor/editor.api';
 
 import { cn } from '@/lib/utils';
 import { applyMonacoDiagnostic, type SQLErrorDiagnostic } from './monacoDiagnostics';
+import {
+  clearModelCompletionContext,
+  setModelCompletionContext,
+  type MonacoCompletionColumnMeta,
+} from './monacoDuckDBCompletion';
 import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
 import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
 import { getMonaco } from './monacoSetup';
 import { getSqlEditorIsDarkMode } from './sqlEditorTheme';
+import { extractSqlToExecute, type SQLExecuteRequest } from './sqlStatementAtCursor';
 import { useSqlEditorDarkMode } from './useSqlEditorDarkMode';
 
-export type { SQLErrorDiagnostic };
+export type { SQLErrorDiagnostic, SQLExecuteRequest, MonacoCompletionColumnMeta };
 
 /** Imperative API for callers outside the editor (command palette, explorer). */
 export interface SQLEditorApi {
@@ -29,8 +35,10 @@ export interface SQLEditorProps {
   value: string;
   /** 内容变化回调 */
   onChange?: (value: string) => void;
-  /** 执行回调 (Ctrl+Enter / Cmd+Enter / F8) */
-  onExecute?: () => void;
+  /** 执行回调 (Ctrl+Enter / Cmd+Enter / F8，支持提取选中/光标所在语句) */
+  onExecute?: (request?: SQLExecuteRequest) => void;
+  /** 格式化回调（Shift+Alt+F 无选区时优先协同外部状态格式化） */
+  onFormat?: () => void;
   /** 是否只读 */
   readOnly?: boolean;
   /** 占位符文本 */
@@ -41,14 +49,18 @@ export interface SQLEditorProps {
   minHeight?: string;
   /** 最大高度 */
   maxHeight?: string;
-  /** 表名列表（保留供 Phase 3 补全联动） */
+  /** 表名列表（用于补全关联） */
   tables?: string[];
-  /** 列名映射（保留供 Phase 3 补全联动） */
+  /** 列名映射（用于补全关联） */
   columns?: Record<string, string[]>;
-  /** 当前 SQL 涉及表的列名（保留供 Phase 3 补全联动） */
+  /** 带列类型信息的列详情映射（用于展示字段类型与降级补全） */
+  columnDetails?: Record<string, MonacoCompletionColumnMeta[]>;
+  /** 当前 SQL 涉及表的列名（用于补全关联） */
   columnNameHints?: string[];
-  /** FROM 主表名（保留供 Phase 3 补全联动） */
+  /** FROM 主表名（用于补全关联） */
   defaultTable?: string;
+  /** 是否启用后端 DuckDB 原生 sql_auto_complete 联调（Quack 远端连接关闭） */
+  enableRemoteAutocomplete?: boolean;
   /** 是否自动聚焦 */
   autoFocus?: boolean;
   /** DuckDB 返回的一处一基 SQL 错误位置 */
@@ -98,7 +110,16 @@ function buildEditorOptions(params: {
       autoFindInSelection: 'multiline',
       seedSearchStringFromSelection: 'always',
     },
-    quickSuggestions: false,
+    fixedOverflowWidgets: true,
+    quickSuggestions: {
+      other: true,
+      comments: false,
+      strings: false,
+    },
+    quickSuggestionsDelay: 100,
+    suggestOnTriggerCharacters: true,
+    acceptSuggestionOnEnter: 'on',
+    tabCompletion: 'on',
     wordBasedSuggestions: 'off',
   };
 }
@@ -110,15 +131,18 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   value,
   onChange,
   onExecute,
+  onFormat,
   readOnly = false,
   placeholder = '',
   className,
   minHeight = '200px',
   maxHeight = '400px',
-  tables: _tables = [],
-  columns: _columns = {},
-  columnNameHints: _columnNameHints = [],
-  defaultTable: _defaultTable,
+  tables = [],
+  columns = {},
+  columnDetails = {},
+  columnNameHints = [],
+  defaultTable,
+  enableRemoteAutocomplete = true,
   autoFocus = false,
   diagnostic = null,
   fill = false,
@@ -136,6 +160,11 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   useEffect(() => {
     onExecuteRef.current = onExecute;
   }, [onExecute]);
+
+  const onFormatRef = useRef(onFormat);
+  useEffect(() => {
+    onFormatRef.current = onFormat;
+  }, [onFormat]);
 
   const onChangeRef = useRef(onChange);
   useEffect(() => {
@@ -160,6 +189,16 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
 
     const initialTheme = syncMonacoTheme(monaco, getSqlEditorIsDarkMode());
     const model = monaco.editor.createModel(value, DUCKDB_MONACO_LANGUAGE_ID);
+    setModelCompletionContext(model, {
+      tables,
+      columns,
+      columnDetails,
+      columnNameHints,
+      defaultTable,
+      enableRemoteAutocomplete,
+      readOnly,
+    });
+
     const editor = monaco.editor.create(host, {
       model,
       ...buildEditorOptions({
@@ -173,11 +212,48 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     editorRef.current = editor;
 
     const runExecute = () => {
-      onExecuteRef.current?.();
+      const request = extractSqlToExecute({
+        fullText: model.getValue(),
+        selection: editor.getSelection?.(),
+        getValueInRange:
+          typeof model.getValueInRange === 'function'
+            ? (range) => model.getValueInRange(range as Monaco.IRange)
+            : undefined,
+        position: editor.getPosition?.(),
+        getOffsetAt:
+          typeof model.getOffsetAt === 'function'
+            ? (pos) => model.getOffsetAt(pos)
+            : undefined,
+        getPositionAt:
+          typeof model.getPositionAt === 'function'
+            ? (offset) => model.getPositionAt(offset)
+            : undefined,
+      });
+      onExecuteRef.current?.(request);
     };
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyCode.F8, runExecute);
+
+    const runFormat = () => {
+      if (readOnlyRef.current) return;
+      const selection = editor.getSelection?.();
+      if (selection && !selection.isEmpty()) {
+        void editor.getAction?.('editor.action.formatSelection')?.run();
+        return;
+      }
+      if (onFormatRef.current) {
+        onFormatRef.current();
+        return;
+      }
+      void editor.getAction?.('editor.action.formatDocument')?.run();
+    };
+    if (monaco.KeyMod?.Shift && monaco.KeyMod?.Alt && monaco.KeyCode?.KeyF) {
+      editor.addCommand(
+        monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF,
+        runFormat
+      );
+    }
 
     const changeDisposable = editor.onDidChangeModelContent(() => {
       if (isApplyingExternalValueRef.current) {
@@ -225,6 +301,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     }
 
     return () => {
+      clearModelCompletionContext(model);
       sizeDisposable?.dispose();
       changeDisposable.dispose();
       if (apiRef) {
@@ -236,6 +313,29 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       model.dispose();
     };
   }, []);
+
+  // 同步当前模型关联的表/列类型元数据与远端补全开关
+  useEffect(() => {
+    const model = modelRef.current;
+    if (!model) return;
+    setModelCompletionContext(model, {
+      tables,
+      columns,
+      columnDetails,
+      columnNameHints,
+      defaultTable,
+      enableRemoteAutocomplete,
+      readOnly,
+    });
+  }, [
+    tables,
+    columns,
+    columnDetails,
+    columnNameHints,
+    defaultTable,
+    enableRemoteAutocomplete,
+    readOnly,
+  ]);
 
   // 同步外部受控 value 变化（加防重入标记避免回环触发 onChange）
   useEffect(() => {

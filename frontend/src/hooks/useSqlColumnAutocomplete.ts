@@ -3,6 +3,7 @@ import { useQueries } from '@tanstack/react-query';
 import { getDuckDBTableDetail, getExternalTableDetail } from '@/api';
 import type { SelectedTable } from '@/types/SelectedTable';
 import {
+  generateDatabaseAlias,
   parseSQLTableReferences,
   type ParsedTableReference,
 } from '@/utils/sqlUtils';
@@ -27,8 +28,48 @@ export interface UseSqlColumnAutocompleteOptions {
 
 export interface UseSqlColumnAutocompleteResult {
   columnMap: Record<string, string[]>;
+  columnDetails: Record<string, TableColumn[]>;
   flatColumnNames: string[];
   isLoading: boolean;
+}
+
+function registerColumnDetailKeys(
+  detailMap: Record<string, TableColumn[]>,
+  columns: TableColumn[],
+  options: {
+    table?: SelectedTable;
+    parsedRef?: ParsedTableReference;
+  }
+): void {
+  if (columns.length === 0) return;
+
+  const register = (key: string | null | undefined) => {
+    if (key) {
+      detailMap[key] = columns;
+    }
+  };
+
+  const { table, parsedRef } = options;
+
+  if (table) {
+    const norm = normalizeSelectedTable(table);
+    register(norm.name);
+    if (norm.source === 'external' && norm.connection) {
+      const alias = generateDatabaseAlias(norm.connection);
+      if (norm.schema) {
+        register(`${alias}.${norm.schema}.${norm.name}`);
+      }
+      register(`${alias}.${norm.name}`);
+    }
+  }
+
+  if (parsedRef) {
+    register(parsedRef.fullName);
+    register(parsedRef.tableName);
+    if (parsedRef.tableAlias) {
+      register(parsedRef.tableAlias);
+    }
+  }
 }
 
 function tableDedupeKey(table: SelectedTable): string {
@@ -126,20 +167,25 @@ export function useSqlColumnAutocomplete(
     }),
   });
 
-  const columnMap = useMemo(() => {
+  const { columnMap, columnDetails } = useMemo(() => {
     const map: Record<string, string[]> = {};
+    const details: Record<string, TableColumn[]> = {};
 
     tableEntries.forEach((entry, index) => {
-      const cols = columnQueries[index]?.data ?? [];
-      const names = cols.map((c) => c.name).filter(Boolean);
+      const cols = (columnQueries[index]?.data ?? []).filter((c) => Boolean(c?.name));
+      const names = cols.map((c) => c.name);
       if (names.length === 0) return;
       registerAutocompleteColumnKeys(map, names, {
         table: entry.table,
         parsedRef: entry.parsedRef,
       });
+      registerColumnDetailKeys(details, cols, {
+        table: entry.table,
+        parsedRef: entry.parsedRef,
+      });
     });
 
-    return map;
+    return { columnMap: map, columnDetails: details };
   }, [tableEntries, columnQueries]);
 
   const flatColumnNames = useMemo(() => {
@@ -152,7 +198,7 @@ export function useSqlColumnAutocomplete(
 
   const isLoading = columnQueries.some((q) => q.isLoading);
 
-  return { columnMap, flatColumnNames, isLoading };
+  return { columnMap, columnDetails, flatColumnNames, isLoading };
 }
 
 export default useSqlColumnAutocomplete;

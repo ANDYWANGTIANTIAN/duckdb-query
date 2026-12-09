@@ -18,32 +18,30 @@ const stubState = vi.hoisted(() => {
   const commands = new Map<number, () => void>();
   let contentListeners: ContentListener[] = [];
   let currentValue = '';
-  let currentSelection = {
-    startLineNumber: 1,
-    startColumn: 1,
-    endLineNumber: 1,
-    endColumn: 1,
-    positionLineNumber: 1,
-    positionColumn: 1,
-    selectionStartLineNumber: 1,
-    selectionStartColumn: 1,
-  };
+  const makeSelection = (
+    sl: number,
+    sc: number,
+    el: number,
+    ec: number
+  ) => ({
+    startLineNumber: sl,
+    startColumn: sc,
+    endLineNumber: el,
+    endColumn: ec,
+    positionLineNumber: el,
+    positionColumn: ec,
+    selectionStartLineNumber: sl,
+    selectionStartColumn: sc,
+    isEmpty: () => sl === el && sc === ec,
+  });
+  let currentSelection = makeSelection(1, 1, 1, 1);
 
   const reset = () => {
     registeredLanguages.length = 0;
     commands.clear();
     contentListeners = [];
     currentValue = '';
-    currentSelection = {
-      startLineNumber: 1,
-      startColumn: 1,
-      endLineNumber: 1,
-      endColumn: 1,
-      positionLineNumber: 1,
-      positionColumn: 1,
-      selectionStartLineNumber: 1,
-      selectionStartColumn: 1,
-    };
+    currentSelection = makeSelection(1, 1, 1, 1);
   };
 
   const emitContentChange = (isFlush = false) => {
@@ -54,6 +52,24 @@ const stubState = vi.hoisted(() => {
 
   const getLines = () => currentValue.split('\n');
 
+  const getOffsetAtPos = (pos: { lineNumber: number; column: number }) => {
+    const lines = getLines();
+    let offset = 0;
+    for (let i = 0; i < pos.lineNumber - 1; i += 1) {
+      offset += (lines[i] ?? '').length + 1;
+    }
+    return offset + pos.column - 1;
+  };
+
+  const getPositionAtOffset = (offset: number) => {
+    const clamped = Math.max(0, Math.min(offset, currentValue.length));
+    const slice = currentValue.slice(0, clamped).split('\n');
+    return {
+      lineNumber: slice.length,
+      column: (slice[slice.length - 1] ?? '').length + 1,
+    };
+  };
+
   const modelDispose = vi.fn();
   const model = {
     getValue: vi.fn(() => currentValue),
@@ -62,16 +78,7 @@ const stubState = vi.hoisted(() => {
       const lines = getLines();
       const lastLine = lines.length;
       const lastCol = lines[lastLine - 1].length + 1;
-      currentSelection = {
-        startLineNumber: lastLine,
-        startColumn: lastCol,
-        endLineNumber: lastLine,
-        endColumn: lastCol,
-        positionLineNumber: lastLine,
-        positionColumn: lastCol,
-        selectionStartLineNumber: lastLine,
-        selectionStartColumn: lastCol,
-      };
+      currentSelection = makeSelection(lastLine, lastCol, lastLine, lastCol);
       emitContentChange(true);
     }),
     getLineCount: vi.fn(() => getLines().length),
@@ -86,12 +93,15 @@ const stubState = vi.hoisted(() => {
       endLineNumber: number;
       endColumn: number;
     }) => {
-      const lines = getLines();
-      if (range.startLineNumber === range.endLineNumber) {
-        const line = lines[range.startLineNumber - 1] ?? '';
-        return line.slice(range.startColumn - 1, range.endColumn - 1);
-      }
-      return currentValue;
+      const start = getOffsetAtPos({
+        lineNumber: range.startLineNumber,
+        column: range.startColumn,
+      });
+      const end = getOffsetAtPos({
+        lineNumber: range.endLineNumber,
+        column: range.endColumn,
+      });
+      return currentValue.slice(start, end);
     }),
     getFullModelRange: vi.fn(() => {
       const lines = getLines();
@@ -102,11 +112,12 @@ const stubState = vi.hoisted(() => {
         endColumn: lines[lines.length - 1].length + 1,
       };
     }),
-    getPositionAt: vi.fn((offset: number) => ({ lineNumber: 1, column: offset + 1 })),
-    getOffsetAt: vi.fn((pos: { lineNumber: number; column: number }) => pos.column - 1),
+    getPositionAt: vi.fn((offset: number) => getPositionAtOffset(offset)),
+    getOffsetAt: vi.fn((pos: { lineNumber: number; column: number }) => getOffsetAtPos(pos)),
     dispose: modelDispose,
   };
 
+  const actionRunMock = vi.fn(async () => {});
   const editorDispose = vi.fn();
   const focus = vi.fn();
   const updateOptions = vi.fn();
@@ -135,16 +146,7 @@ const stubState = vi.hoisted(() => {
     const inserted = `${startText}${text}${endText}`;
     currentValue = [...before, inserted, ...after].join('\n');
     const newCol = startCol + text.length;
-    currentSelection = {
-      startLineNumber: startLine,
-      startColumn: newCol,
-      endLineNumber: startLine,
-      endColumn: newCol,
-      positionLineNumber: startLine,
-      positionColumn: newCol,
-      selectionStartLineNumber: startLine,
-      selectionStartColumn: newCol,
-    };
+    currentSelection = makeSelection(startLine, newCol, startLine, newCol);
     emitContentChange(false);
   };
 
@@ -162,16 +164,7 @@ const stubState = vi.hoisted(() => {
       column: currentSelection.positionColumn,
     })),
     setPosition: vi.fn((pos: { lineNumber: number; column: number }) => {
-      currentSelection = {
-        startLineNumber: pos.lineNumber,
-        startColumn: pos.column,
-        endLineNumber: pos.lineNumber,
-        endColumn: pos.column,
-        positionLineNumber: pos.lineNumber,
-        positionColumn: pos.column,
-        selectionStartLineNumber: pos.lineNumber,
-        selectionStartColumn: pos.column,
-      };
+      currentSelection = makeSelection(pos.lineNumber, pos.column, pos.lineNumber, pos.column);
     }),
     executeEdits: vi.fn(
       (
@@ -196,6 +189,9 @@ const stubState = vi.hoisted(() => {
     updateOptions,
     layout,
     getContentHeight: vi.fn(() => 120),
+    getAction: vi.fn((_actionId: string) => ({
+      run: actionRunMock,
+    })),
     addCommand: vi.fn((keybinding: number, handler: () => void) => {
       commands.set(keybinding, handler);
       return `cmd-${keybinding}`;
@@ -234,7 +230,7 @@ const stubState = vi.hoisted(() => {
   const monacoMock = {
     MarkerSeverity: { Error: 8, Warning: 4, Info: 2, Hint: 1 },
     KeyMod: { CtrlCmd: 2048, WinCtrl: 256, Alt: 512, Shift: 1024 },
-    KeyCode: { Enter: 3, Slash: 85, F8: 66 },
+    KeyCode: { Enter: 3, KeyF: 36, Slash: 85, F8: 66 },
     Range: class {
       startLineNumber: number;
       startColumn: number;
@@ -304,22 +300,17 @@ const stubState = vi.hoisted(() => {
     editorDispose,
     modelDispose,
     updateOptions,
+    actionRunMock,
+    setSelectionRange: (sl: number, sc: number, el: number, ec: number) => {
+      currentSelection = makeSelection(sl, sc, el, ec);
+    },
     reset,
     simulateUserEdit: (nextValue: string) => {
       currentValue = nextValue;
       const lines = getLines();
       const lastLine = lines.length;
       const lastCol = lines[lastLine - 1].length + 1;
-      currentSelection = {
-        startLineNumber: lastLine,
-        startColumn: lastCol,
-        endLineNumber: lastLine,
-        endColumn: lastCol,
-        positionLineNumber: lastLine,
-        positionColumn: lastCol,
-        selectionStartLineNumber: lastLine,
-        selectionStartColumn: lastCol,
-      };
+      currentSelection = makeSelection(lastLine, lastCol, lastLine, lastCol);
       emitContentChange(false);
     },
   };
@@ -480,5 +471,70 @@ describe('SQLEditor (Monaco)', () => {
 
     unmount();
     expect(stubState.editorDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('extracts selected SQL or cursor statement on Ctrl/Cmd+Enter', () => {
+    const onExecute = vi.fn();
+    render(
+      <SQLEditor
+        value={'SELECT 111 AS a;\nSELECT 222 AS b;'}
+        onExecute={onExecute}
+      />
+    );
+
+    const { KeyMod, KeyCode } = stubState.monacoMock;
+    const ctrlCmdEnter = stubState.commands.get(KeyMod.CtrlCmd | KeyCode.Enter);
+
+    // 1. Cursor inside first line -> executes only statement 1
+    stubState.setSelectionRange(1, 5, 1, 5);
+    act(() => {
+      ctrlCmdEnter?.();
+    });
+    expect(onExecute).toHaveBeenLastCalledWith({
+      sql: 'SELECT 111 AS a',
+      isPartial: true,
+      startLineNumber: 1,
+      startColumn: 1,
+    });
+
+    // 2. Non-empty selection inside statement 2 -> executes selected text with line/col offset
+    stubState.setSelectionRange(2, 8, 2, 16);
+    act(() => {
+      ctrlCmdEnter?.();
+    });
+    expect(onExecute).toHaveBeenLastCalledWith({
+      sql: '222 AS b',
+      isPartial: true,
+      startLineNumber: 2,
+      startColumn: 8,
+    });
+  });
+
+  it('handles Shift+Alt+F with onFormat on empty selection and Monaco formatSelection on selection', () => {
+    const onFormat = vi.fn();
+    render(<SQLEditor value="select a from t" onFormat={onFormat} />);
+
+    const { KeyMod, KeyCode } = stubState.monacoMock;
+    const shiftAltF = stubState.commands.get(KeyMod.Shift | KeyMod.Alt | KeyCode.KeyF);
+    expect(shiftAltF).toBeTypeOf('function');
+
+    // Empty selection -> delegates to onFormat
+    stubState.setSelectionRange(1, 1, 1, 1);
+    act(() => {
+      shiftAltF?.();
+    });
+    expect(onFormat).toHaveBeenCalledTimes(1);
+    expect(stubState.editorInstance.getAction).not.toHaveBeenCalled();
+
+    // Non-empty selection -> invokes editor.action.formatSelection
+    stubState.setSelectionRange(1, 1, 1, 9);
+    act(() => {
+      shiftAltF?.();
+    });
+    expect(stubState.editorInstance.getAction).toHaveBeenCalledWith(
+      'editor.action.formatSelection'
+    );
+    expect(stubState.actionRunMock).toHaveBeenCalledTimes(1);
+    expect(onFormat).toHaveBeenCalledTimes(1);
   });
 });

@@ -50,4 +50,23 @@ describe('AI shortcut in the SQL editor', () => {
     fireEvent.keyDown(input, { key: 'l', metaKey: true });
     expect(ai).not.toHaveBeenCalled();
   });
+  it('suppresses navigation shortcuts on Monaco Chromium native-edit-context surface while allowing AI shortcut', () => {
+    const ai = vi.fn();
+    const navigate = vi.fn();
+    function NativeEditContextEditor() {
+      useKeyboardShortcuts({ toggleAiPanel: ai, navigateDataSource: navigate });
+      return (
+        <div className="monaco-editor">
+          <div className="native-edit-context" tabIndex={0} role="textbox" aria-label="Monaco EditContext" />
+        </div>
+      );
+    }
+    render(<NativeEditContextEditor />);
+    const surface = screen.getByLabelText('Monaco EditContext');
+    surface.focus();
+    fireEvent.keyDown(surface, { key: 'd', metaKey: true });
+    expect(navigate).not.toHaveBeenCalled();
+    fireEvent.keyDown(surface, { key: 'l', metaKey: true });
+    expect(ai).toHaveBeenCalledOnce();
+  });
 });
