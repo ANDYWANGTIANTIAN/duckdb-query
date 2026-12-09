@@ -205,7 +205,7 @@ describe('Quack cross-layer frontend integration', () => {
 
   it('loading local history while remote editor is active returns to a local editor', async () => {
     const { tabs } = setup();
-    act(() => workspace.handleTableSelect({ name: 'local_orders', source: 'duckdb' }));
+    fireEvent.change(draft(), { target: { value: 'SELECT * FROM local_orders LIMIT 10000' } });
     expect(draft()).toHaveValue('SELECT * FROM local_orders LIMIT 10000');
     act(() => tabs.current!.openQuackQuery(service('A'), 'SELECT remote_value'));
     act(() => tabs.current!.loadSql('SELECT 42', 'sql'));

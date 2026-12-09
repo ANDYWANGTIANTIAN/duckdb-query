@@ -5,10 +5,17 @@
  * 支持联邦查询（自动检测 SQL 中的外部表引用）
  */
 
-import React, { useState, useCallback, useEffect, useMemo } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useContext, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { QueryClientContext } from '@tanstack/react-query';
 import { AlertTriangle } from 'lucide-react';
-import { SQLEditor, type SQLEditorApi, type SQLErrorDiagnostic, type SQLExecuteRequest } from './SQLEditor';
+import {
+  SQLEditor,
+  type SQLEditorApi,
+  type SQLEditorSelectionState,
+  type SQLErrorDiagnostic,
+  type SQLExecuteRequest,
+} from './SQLEditor';
 import { SQLToolbar } from './SQLToolbar';
 import { useSQLEditor } from './hooks/useSQLEditor';
 import { useDuckDBTables } from '@/hooks/useDuckDBTables';
@@ -23,11 +30,11 @@ import { UnrecognizedPrefixWarning } from '@/Query/components/UnrecognizedPrefix
 import { AsyncTaskDialog } from '@/Query/AsyncTasks/AsyncTaskDialog';
 import { SaveQueryDialog } from '@/Query/Bookmarks/SaveQueryDialog';
 import { cn } from '@/lib/utils';
-import type { TableSource } from '@/hooks/useQueryWorkspace';
+import type { ExecutionBatchInfo, TableSource } from '@/types/queryWorkspace';
 import type { SelectedTable } from '@/types/SelectedTable';
 import { getTableName, normalizeSelectedTable } from '@/utils/tableUtils';
+import { invalidateAfterTableCreate } from '@/utils/cacheInvalidation';
 import {
-  generateExternalTableReference,
   getSourceFromSelectedTable,
   parseSQLTableReferences,
   buildAttachDatabasesFromParsedRefs,
@@ -38,12 +45,44 @@ import {
 } from '@/utils/sqlUtils';
 import { tokenizeSQL } from '@/utils/sqlTokenizer';
 import { formatSQLDataGrip } from '@/utils/sqlFormatter';
+import { splitExecutableStatements, splitSqlStatementsWithOffsets } from './sqlStatementAtCursor';
 import { useAiStatus } from '@/hooks/useAiStatus';
 import { ChatToggleButton } from './ai/AiChatDrawer';
 import { agentChatBus, useAgentChatBus } from './ai/agentChatBus';
 import { registerWorkbenchCommand } from '@/Query/workbenchCommands';
 import { FederationChip } from '@/Query/components/FederationChip';
 import type { ApiError } from '@/api';
+
+const EMPTY_SELECTION: SQLEditorSelectionState = {
+  hasSelection: false,
+  selectedSql: '',
+  startLineNumber: 1,
+  startColumn: 1,
+  endLineNumber: 1,
+  endColumn: 1,
+};
+
+function isCreateSqlStatement(sql: string): boolean {
+  const stripped = sql
+    .replace(/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/g, '')
+    .trim();
+  return /^CREATE\b/i.test(stripped);
+}
+
+function isAbortOrCancelError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as { name?: string; code?: string; message?: string };
+  if (err.name === 'AbortError' || err.name === 'CanceledError') {
+    return true;
+  }
+  if (err.code === 'ERR_CANCELED' || err.code === 'ABORTED' || err.code === 'CANCELLED') {
+    return true;
+  }
+  const msg = (err.message || '').toLowerCase();
+  return msg.includes('abort') || msg.includes('cancel');
+}
 
 function diagnosticFromApiError(error: unknown): SQLErrorDiagnostic | null {
   const location = (error as ApiError | undefined)?.details?.sql_location;
@@ -72,7 +111,7 @@ export interface SQLQueryPanelProps {
   onExecute?: (
     sql: string,
     source?: TableSource,
-    options?: { baseSql?: string }
+    options?: { baseSql?: string; propagateError?: boolean; batch?: ExecutionBatchInfo }
   ) => Promise<void>;
   /** 执行成功回调（旧接口，保留兼容） */
   onExecuteSuccess?: (data: any, sql: string) => void;
@@ -110,7 +149,6 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
   executionSource,
   initialSQL = '',
   onSqlChange,
-  selectedTable,
   selectedTables = [],
   onExecute,
   onExecuteSuccess,
@@ -127,8 +165,7 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
   editorFill = false,
 }) => {
   const { t } = useTranslation('common');
-  // const [historyOpen, setHistoryOpen] = useState(false); // Removed
-  const [lastSelectedTableKey, setLastSelectedTableKey] = useState<string | null>(null);
+  const queryClient = useContext(QueryClientContext);
   const [isExecuting, setIsExecuting] = useState(false);
   const [dismissedWarning, setDismissedWarning] = useState(false);
   const [asyncDialogOpen, setAsyncDialogOpen] = useState(false);
@@ -138,9 +175,12 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     baseSql: string;
   } | null>(null);
   const [sqlDiagnostic, setSqlDiagnostic] = useState<SQLErrorDiagnostic | null>(null);
+  const [selectionState, setSelectionState] = useState<SQLEditorSelectionState>(EMPTY_SELECTION);
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null);
   const sqlRevisionRef = React.useRef(0);
   const editorApiRef = React.useRef<SQLEditorApi | null>(null);
   const latestExecutionRef = React.useRef(0);
+  const serialCancelledRef = useRef(false);
   const invalidateSqlDiagnostic = useCallback(() => {
     sqlRevisionRef.current += 1;
     setSqlDiagnostic(null);
@@ -296,43 +336,6 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     const refs = parseSQLTableReferences(sql);
     return refs[0]?.tableName;
   }, [sql, selectedTables]);
-
-  // 计算当前选中表的唯一标识（用于检测表变化）
-  const currentTableKey = useMemo(() => {
-    if (selectedTables.length === 0) return selectedTable;
-    const normalized = normalizeSelectedTable(selectedTables[0]);
-    if (normalized.source === 'external') {
-      return `${normalized.connection?.id ?? 'external'}:${normalized.schema ?? ''}:${normalized.name}`;
-    }
-    return normalized.name;
-  }, [selectedTables, selectedTable]);
-
-  // 当选中表变化时，自动生成 SQL（包含默认 LIMIT）
-  // 统一使用 ATTACH 模式：外部表生成带别名前缀的完整限定名
-  React.useEffect(() => {
-    // 非激活标签只记录「已见过」这次选择，不改写自己的编辑器
-    if (!isActive) {
-      if (currentTableKey !== lastSelectedTableKey) setLastSelectedTableKey(currentTableKey ?? null);
-      return;
-    }
-    if (currentTableKey && currentTableKey !== lastSelectedTableKey && selectedTables.length > 0) {
-      const { qualifiedName } = generateExternalTableReference(selectedTables[0]);
-      const baseSql = `SELECT * FROM ${qualifiedName}`;
-      const displaySql = `${baseSql} LIMIT ${maxQueryRows}`;
-      setSystemLimitedSql({ displaySql, baseSql });
-      invalidateSqlDiagnostic();
-      setSQL(displaySql);
-      setLastSelectedTableKey(currentTableKey);
-    }
-  }, [
-    currentTableKey,
-    invalidateSqlDiagnostic,
-    isActive,
-    lastSelectedTableKey,
-    maxQueryRows,
-    selectedTables,
-    setSQL,
-  ]);
 
   // 处理预览 SQL（仅预填不自动执行）；previewNonce 保证同串重复加载也能回填
   useEffect(() => {
@@ -500,40 +503,131 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     return 'duckdb' as const;
   }, [requiresFederatedQuery, attachDatabases.length, tableSourceInfo.isExternal]);
 
-  // 执行 SQL - 支持整篇执行或编辑器选中/当前语句局部执行
+  const statementCount = useMemo(
+    () => splitSqlStatementsWithOffsets(sql).length,
+    [sql]
+  );
+
+  // 执行 SQL - 支持划选部分运行、单语句与分号分隔的多语句串行执行
   const executeSQL = useCallback(async (override?: SQLExecuteRequest) => {
-    const isPartial = Boolean(override?.isPartial && override.sql.trim());
-    const targetSql = isPartial && override ? override.sql : sql;
-    if (!targetSql.trim()) return;
+    const rawTargetSql = override
+      ? override.sql
+      : selectionState.hasSelection
+        ? selectionState.selectedSql
+        : sql;
+    if (!rawTargetSql.trim()) return;
 
-    // The toolbar is debounced; execution must bind the target SQL statement.
-    const localAliases = extractSqlAttachedAliases(targetSql);
-    const detected = isQuack ? { attachDatabases: [], unrecognizedPrefixes: [] } : buildAttachDatabasesFromParsedRefs(
-      parseSQLTableReferences(targetSql).filter((ref) => !ref.prefix || !localAliases.has(ref.prefix.toLowerCase())),
-      availableConnections,
-      extractSQLQueryAliases(targetSql).filter((alias) => !localAliases.has(alias.toLowerCase())),
+    const isPartial = override
+      ? Boolean(override.isPartial && override.sql.trim())
+      : selectionState.hasSelection;
+    const baseStartLine = override
+      ? override.startLineNumber
+      : selectionState.hasSelection
+        ? selectionState.startLineNumber
+        : 1;
+    const baseStartColumn = override
+      ? override.startColumn
+      : selectionState.hasSelection
+        ? selectionState.startColumn
+        : 1;
+
+    const statements = splitExecutableStatements(
+      rawTargetSql,
+      baseStartLine,
+      baseStartColumn
     );
-    const currentAttachments = mergeAttachDatabases(extractAttachDatabases(selectedTables), detected.attachDatabases, manualDatabases);
+    if (statements.length === 0) return;
 
-    // 检查是否有未识别的前缀且未被忽略
-    if (detected.unrecognizedPrefixes.length > 0 && !dismissedWarning) {
-      // 显示警告，等待用户确认
-      return;
-    }
-
-    // 检查是否混合了不同数据源（非联邦查询模式）
-    if (tableSourceInfo.hasMixedSources && !currentAttachments.requiresFederatedQuery) {
-      onExecuteError?.(
-        new Error('不能在同一查询中混合 DuckDB 表和外部数据库表，请先将外部表导入到 DuckDB'),
-        targetSql
+    const resolveStatementContext = (stmtSql: string) => {
+      const localAliases = extractSqlAttachedAliases(stmtSql);
+      const detected = isQuack
+        ? { attachDatabases: [], unrecognizedPrefixes: [] }
+        : buildAttachDatabasesFromParsedRefs(
+            parseSQLTableReferences(stmtSql).filter(
+              (ref) => !ref.prefix || !localAliases.has(ref.prefix.toLowerCase())
+            ),
+            availableConnections,
+            extractSQLQueryAliases(stmtSql).filter(
+              (alias) => !localAliases.has(alias.toLowerCase())
+            )
+          );
+      const currentAttachments = mergeAttachDatabases(
+        extractAttachDatabases(selectedTables),
+        detected.attachDatabases,
+        manualDatabases
       );
+      return { detected, currentAttachments };
+    };
+
+    const buildExecuteSource = (
+      currentAttachments: ReturnType<typeof mergeAttachDatabases>
+    ): TableSource => {
+      if (isQuack && executionSource) {
+        return executionSource;
+      }
+      if (currentAttachments.requiresFederatedQuery) {
+        return {
+          type: 'federated',
+          connectionId: currentAttachments.attachDatabases[0]?.connectionId,
+          connectionName: currentAttachments.attachDatabases[0]?.alias,
+          attachDatabases: currentAttachments.attachDatabases,
+          ...(executionSource?.dorisNative !== undefined
+            ? { dorisNative: executionSource.dorisNative }
+            : {}),
+        };
+      }
+      return { type: 'duckdb' };
+    };
+
+    const applyShiftedDiagnostic = (
+      err: unknown,
+      startLineNumber: number,
+      startColumn: number,
+      shouldShift: boolean
+    ) => {
+      const rawDiagnostic = diagnosticFromApiError(err);
+      if (rawDiagnostic && shouldShift) {
+        const lineShift = Math.max(0, startLineNumber - 1);
+        const colShift =
+          rawDiagnostic.line === 1 ? Math.max(0, startColumn - 1) : 0;
+        setSqlDiagnostic({
+          ...rawDiagnostic,
+          line: rawDiagnostic.line + lineShift,
+          column: rawDiagnostic.column + colShift,
+          endColumn:
+            rawDiagnostic.endColumn !== undefined
+              ? rawDiagnostic.endColumn + colShift
+              : undefined,
+        });
+      } else {
+        setSqlDiagnostic(rawDiagnostic);
+      }
+    };
+
+    if (!onExecute) {
+      execute({ isPreview: true });
       return;
     }
 
-    if (onExecute) {
-      // 使用统一的执行入口，传递数据源信息
+    // 单语句路径（保持整篇执行的 LIMIT 与 exact baseSql 语义）
+    if (statements.length === 1) {
+      const stmt = statements[0];
+      const targetSql = !isPartial ? rawTargetSql : stmt.sql;
+      const { detected, currentAttachments } = resolveStatementContext(targetSql);
+
+      if (detected.unrecognizedPrefixes.length > 0 && !dismissedWarning) {
+        return;
+      }
+
+      if (tableSourceInfo.hasMixedSources && !currentAttachments.requiresFederatedQuery) {
+        onExecuteError?.(
+          new Error('不能在同一查询中混合 DuckDB 表和外部数据库表，请先将外部表导入到 DuckDB'),
+          targetSql
+        );
+        return;
+      }
+
       setIsExecuting(true);
-      // 智能处理 LIMIT：前端显示限制，保留用户原始 SQL；局部执行时不改写整篇编辑器文本
       const { displaySql, baseSql, systemLimitApplied } = applyDisplayLimit(targetSql);
       if (isPartial) {
         setSystemLimitedSql(null);
@@ -546,22 +640,13 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
       } else {
         setSystemLimitedSql(null);
       }
+
       const startTime = Date.now();
       const executionRevision = sqlRevisionRef.current;
       const executionId = ++latestExecutionRef.current;
       try {
         setSqlDiagnostic(null);
-        // 构建执行时的 TableSource，包含联邦查询信息
-        const executeSource: TableSource = isQuack && executionSource ? executionSource : currentAttachments.requiresFederatedQuery
-          ? {
-            type: 'federated',
-            connectionId: currentAttachments.attachDatabases[0]?.connectionId,
-            connectionName: currentAttachments.attachDatabases[0]?.alias,
-            attachDatabases: currentAttachments.attachDatabases,
-            ...(executionSource?.dorisNative !== undefined ? { dorisNative: executionSource.dorisNative } : {}),
-          }
-          : { type: 'duckdb' };
-
+        const executeSource = buildExecuteSource(currentAttachments);
         await onExecute(displaySql, executeSource, { baseSql });
         addToHistory({
           type: 'sql',
@@ -569,33 +654,17 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
           ...(isQuack ? { source: executionSource } : {}),
           executionTime: Date.now() - startTime,
         });
-        // 重置警告状态
+        if (isCreateSqlStatement(displaySql) && queryClient) {
+          void invalidateAfterTableCreate(queryClient);
+        }
         setDismissedWarning(false);
       } catch (err) {
-        const retired = err as { name?: string; code?: string } | null;
-        if (isQuack && (retired?.name === 'AbortError' || retired?.name === 'CanceledError'
-          || retired?.code === 'ERR_CANCELED' || retired?.code === 'QUERY_CANCELLED')) return;
+        if (isQuack && isAbortOrCancelError(err)) return;
         if (
           executionRevision === sqlRevisionRef.current &&
           executionId === latestExecutionRef.current
         ) {
-          const rawDiagnostic = diagnosticFromApiError(err);
-          if (rawDiagnostic && isPartial && override) {
-            const lineShift = Math.max(0, override.startLineNumber - 1);
-            const colShift =
-              rawDiagnostic.line === 1 ? Math.max(0, override.startColumn - 1) : 0;
-            setSqlDiagnostic({
-              ...rawDiagnostic,
-              line: rawDiagnostic.line + lineShift,
-              column: rawDiagnostic.column + colShift,
-              endColumn:
-                rawDiagnostic.endColumn !== undefined
-                  ? rawDiagnostic.endColumn + colShift
-                  : undefined,
-            });
-          } else {
-            setSqlDiagnostic(rawDiagnostic);
-          }
+          applyShiftedDiagnostic(err, stmt.startLineNumber, stmt.startColumn, isPartial);
         }
         console.error('SQL execution failed:', err);
         addToHistory({
@@ -608,17 +677,124 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
       } finally {
         setIsExecuting(false);
       }
-    } else {
-      // 回退到内部执行（仅支持 DuckDB）
-      execute({ isPreview: true });
+      return;
     }
-  }, [sql, onExecute, execute, onExecuteError, tableSourceInfo, applyDisplayLimit,
-    availableConnections, selectedTables, manualDatabases, dismissedWarning, addToHistory,
-    invalidateSqlDiagnostic, setSQL, isQuack, executionSource]);
+
+    // 多语句串行执行（分号分隔；逐条执行，遇错或取消立即停止）
+    const batchId = crypto.randomUUID();
+    serialCancelledRef.current = false;
+    setSystemLimitedSql(null);
+    setIsExecuting(true);
+    setBatchProgress({ current: 1, total: statements.length });
+    setSqlDiagnostic(null);
+    const executionRevision = sqlRevisionRef.current;
+
+    try {
+      for (let i = 0; i < statements.length; i += 1) {
+        if (serialCancelledRef.current) {
+          break;
+        }
+        setBatchProgress({ current: i + 1, total: statements.length });
+        const stmt = statements[i];
+        const { detected, currentAttachments } = resolveStatementContext(stmt.sql);
+
+        if (detected.unrecognizedPrefixes.length > 0 && !dismissedWarning) {
+          break;
+        }
+        if (tableSourceInfo.hasMixedSources && !currentAttachments.requiresFederatedQuery) {
+          onExecuteError?.(
+            new Error('不能在同一查询中混合 DuckDB 表和外部数据库表，请先将外部表导入到 DuckDB'),
+            stmt.sql
+          );
+          break;
+        }
+
+        const { displaySql, baseSql } = applyDisplayLimit(stmt.sql);
+        const startTime = Date.now();
+        const executionId = ++latestExecutionRef.current;
+        try {
+          const executeSource = buildExecuteSource(currentAttachments);
+          await onExecute(displaySql, executeSource, {
+            baseSql,
+            propagateError: true,
+            batch: {
+              batchId,
+              statementIndex: i + 1,
+              statementTotal: statements.length,
+            },
+          });
+          addToHistory({
+            type: 'sql',
+            sql: displaySql,
+            ...(isQuack ? { source: executionSource } : {}),
+            executionTime: Date.now() - startTime,
+          });
+          if (isCreateSqlStatement(displaySql) && queryClient) {
+            void invalidateAfterTableCreate(queryClient);
+          }
+          setDismissedWarning(false);
+        } catch (err) {
+          if (serialCancelledRef.current || isAbortOrCancelError(err)) {
+            break;
+          }
+          if (
+            executionRevision === sqlRevisionRef.current &&
+            executionId === latestExecutionRef.current
+          ) {
+            applyShiftedDiagnostic(err, stmt.startLineNumber, stmt.startColumn, true);
+          }
+          console.error('SQL serial execution stopped on error:', err);
+          addToHistory({
+            type: 'sql',
+            sql: displaySql,
+            ...(isQuack ? { source: executionSource } : {}),
+            error: (err as Error)?.message || String(err),
+          });
+          onExecuteError?.(err as Error, displaySql);
+          break;
+        }
+      }
+    } finally {
+      setBatchProgress(null);
+      setIsExecuting(false);
+    }
+  }, [
+    sql,
+    selectionState,
+    onExecute,
+    execute,
+    onExecuteError,
+    tableSourceInfo,
+    applyDisplayLimit,
+    availableConnections,
+    selectedTables,
+    manualDatabases,
+    dismissedWarning,
+    addToHistory,
+    invalidateSqlDiagnostic,
+    setSQL,
+    isQuack,
+    executionSource,
+    queryClient,
+  ]);
 
   const handleExecute = useCallback(() => {
     void executeSQL();
   }, [executeSQL]);
+
+  const handleExecuteAll = useCallback(() => {
+    void executeSQL({
+      sql,
+      isPartial: false,
+      startLineNumber: 1,
+      startColumn: 1,
+    });
+  }, [executeSQL, sql]);
+
+  const handleCancel = useCallback(() => {
+    serialCancelledRef.current = true;
+    onCancel?.();
+  }, [onCancel]);
 
   const handleEditorExecute = useCallback(
     (request?: SQLExecuteRequest) => {
@@ -709,10 +885,14 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
       {/* 工具栏 */}
       <SQLToolbar
         onExecute={handleExecute}
-        onCancel={onCancel}
+        onExecuteAll={handleExecuteAll}
+        onCancel={onCancel ? handleCancel : undefined}
         onAsyncExecute={handleAsyncExecute}
         onFormat={handleFormat}
         onSave={isQuack ? undefined : () => setSaveDialogOpen(true)}
+        hasSelection={selectionState.hasSelection}
+        statementCount={statementCount}
+        batchProgress={batchProgress}
         isExecuting={executing}
         isCancelling={isCancelling}
         disableExecute={!sql.trim() || (tableSourceInfo.hasMixedSources && !requiresFederatedQuery)}
@@ -745,6 +925,7 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
           value={sql}
           onChange={handleSQLChange}
           onExecute={handleEditorExecute}
+          onSelectionChange={setSelectionState}
           onFormat={handleFormat}
           placeholder={t('query.sql.placeholder')}
           minHeight={editorMinHeight}

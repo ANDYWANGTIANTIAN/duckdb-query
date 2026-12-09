@@ -4,7 +4,7 @@ import { Folder, Loader2 } from 'lucide-react';
 import { TreeNode } from './TreeNode';
 import { TableItem } from './TableItem';
 import { useSchemaTables } from '@/hooks/useSchemaTables';
-import type { DatabaseType, SelectedTable } from '@/types/SelectedTable';
+import type { DatabaseType, SelectedTable, SelectedTableObject } from '@/types/SelectedTable';
 import { createExternalTable, isTableSelected } from '@/utils/tableUtils';
 
 /**
@@ -22,7 +22,9 @@ interface SchemaNodeProps {
   schema: Schema;
   level: number;
   selectedTables: SelectedTable[];
+  inspectedTable?: SelectedTableObject | null;
   onTableSelect: (table: SelectedTable) => void;
+  onInspectTable?: (table: SelectedTableObject) => void;
   selectionMode?: 'single' | 'multiple';
   onPreview?: (table: SelectedTable) => void;
   onImport?: (table: SelectedTable) => void;
@@ -37,7 +39,9 @@ export const SchemaNode: React.FC<SchemaNodeProps> = ({
   schema,
   level,
   selectedTables,
+  inspectedTable = null,
   onTableSelect,
+  onInspectTable,
   selectionMode = 'single',
   onPreview,
   onImport,
@@ -114,8 +118,10 @@ export const SchemaNode: React.FC<SchemaNodeProps> = ({
               table={tableObj}
               rowCount={table.row_count}
               isSelected={isTableSelected(tableObj, selectedTables)}
+              isInspected={isTableSelected(tableObj, inspectedTable ? [inspectedTable] : [])}
               selectionMode={selectionMode}
               onSelect={onTableSelect}
+              onInspect={onInspectTable}
               onPreview={onPreview}
               onImport={onImport}
               searchQuery={searchQuery}

@@ -79,6 +79,7 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({ previewSQL, prev
     closeResultTabsToLeftOf,
     closeResultTabsToRightOf,
     toggleResultTabPinById,
+    clearUnpinnedResultTabs,
     displayPreview: displayQueryPreview,
     cancel: cancelQuery,
     isCancelling,
@@ -443,12 +444,16 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({ previewSQL, prev
                   retainQueryResults={retainQueryResults}
                   resultTabs={resultTabs}
                   activeResultTabId={activeResultTabId}
+                  activeExecution={
+                    activeExecution && !activeExecution.isRefresh ? activeExecution : null
+                  }
                   onSelectResultTab={selectResultTab}
                   onCloseResultTab={closeResultTabById}
                   onCloseOtherResultTabs={closeOtherResultTabsById}
                   onCloseResultTabsToLeft={closeResultTabsToLeftOf}
                   onCloseResultTabsToRight={closeResultTabsToRightOf}
                   onTogglePinResultTab={toggleResultTabPinById}
+                  onClearUnpinnedResultTabs={clearUnpinnedResultTabs}
                   singleResultSlotLabel={singleResultSlotLabel}
                   autoOpenImportDialog={autoOpenImportDialog}
                   onAutoOpenImportDialogConsumed={() => setAutoOpenImportDialog(false)}

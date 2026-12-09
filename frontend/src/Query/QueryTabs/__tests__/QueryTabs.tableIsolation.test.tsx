@@ -21,12 +21,15 @@ vi.mock('react-i18next', () => ({
     i18n: { language: 'zh' },
   }),
 }));
-vi.mock('../../SQLQuery', () => ({ SQLQueryPanel: ({ isActive, selectedTables, previewNonce, executionSource }: { isActive: boolean; selectedTables: SelectedTable[]; previewNonce?: number; executionSource?: import('@/types/queryWorkspace').TableSource }) => {
+vi.mock('../../SQLQuery', () => ({ SQLQueryPanel: ({ isActive, selectedTables, previewSQL, previewNonce, executionSource, onSqlChange }: { isActive: boolean; selectedTables: SelectedTable[]; previewSQL?: string; previewNonce?: number; executionSource?: import('@/types/queryWorkspace').TableSource; onSqlChange?: (sql: string) => void }) => {
   if (isActive) panelProps.source = executionSource;
   if (isActive) panelProps.previewNonce = previewNonce;
   if (isActive) panelProps.activeSqlTables = selectedTables;
-  const [draft, setDraft] = useState('');
-  return <input aria-label={isActive ? 'active editor' : 'inactive editor'} value={draft} onChange={(event) => setDraft(event.target.value)} />;
+  const [draft, setDraft] = useState(previewSQL ?? '');
+  return <input aria-label={isActive ? 'active editor' : 'inactive editor'} value={draft} onChange={(event) => {
+    setDraft(event.target.value);
+    onSqlChange?.(event.target.value);
+  }} />;
 } }));
 vi.mock('../../JoinQuery', () => ({
   JoinQueryPanel: ({ selectedTables }: { selectedTables: SelectedTable[] }) => {
@@ -165,4 +168,27 @@ it('keeps remote targets and local drafts independent', () => {
   fireEvent.click(screen.getByRole('tab', { name: 'SQL 1' }));
   expect(panelProps.source).toBeUndefined();
   expect(screen.getByLabelText('active editor')).toHaveValue('SELECT local_value');
+});
+
+it('opens a new SQL tab on openTableQuery when active SQL draft is non-empty', () => {
+  render(
+    <QueryTabs
+      activeTab="sql"
+      selectedTablesByTab={selectedTablesByTab}
+      onTabChange={vi.fn()}
+      onExecute={vi.fn(async () => undefined)}
+    />
+  );
+
+  fireEvent.change(screen.getByLabelText('active editor'), {
+    target: { value: 'SELECT 123 AS dirty_draft' },
+  });
+
+  act(() => queueWorkbenchCommand('openTableQuery', 'SELECT * FROM orders LIMIT 100;'));
+
+  expect(screen.getByRole('tab', { name: 'SQL 2' })).toHaveAttribute('aria-selected', 'true');
+  expect(screen.getByLabelText('active editor')).toHaveValue('SELECT * FROM orders LIMIT 100;');
+
+  fireEvent.click(screen.getByRole('tab', { name: 'SQL 1' }));
+  expect(screen.getByLabelText('active editor')).toHaveValue('SELECT 123 AS dirty_draft');
 });

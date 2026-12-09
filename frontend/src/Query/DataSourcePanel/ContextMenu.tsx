@@ -43,6 +43,7 @@ import type { SelectedTableObject } from '@/types/SelectedTable';
 import { invalidateDuckDBTables } from '@/hooks/useDuckDBTables';
 import { invalidateDataSources } from '@/hooks/useDataSources';
 import { invalidateTableColumns } from '@/hooks/useTableColumns';
+import { invalidateTableOverview } from '@/hooks/useTableOverview';
 import { invalidateAfterTableDelete } from '@/utils/cacheInvalidation';
 import { showSuccessToast, showErrorToast, showDownloadStartedToast } from '@/utils/toastHelpers';
 
@@ -187,6 +188,7 @@ export const TableContextMenu: React.FC<TableContextMenuProps> = ({
         invalidateDuckDBTables(queryClient),
         invalidateDataSources(queryClient),
         invalidateTableColumns(queryClient, table.name),
+        invalidateTableOverview(queryClient, table.name),
       ]);
       showSuccessToast(t, 'TABLE_REFRESHED', t('dataSource.refreshSuccess', { tableName: table.name }));
     } catch (error) {

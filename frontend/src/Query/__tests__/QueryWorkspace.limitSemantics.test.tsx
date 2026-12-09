@@ -60,6 +60,8 @@ vi.mock('@/hooks/useQueryRunner', () => ({
     closeResultTabsToLeftOf: vi.fn(),
     closeResultTabsToRightOf: vi.fn(),
     toggleResultTabPinById: vi.fn(),
+    clearUnpinnedResultTabs: vi.fn(),
+    activeExecution: null,
     displayPreview: vi.fn(),
     cancel: vi.fn(),
     isCancelling: false,

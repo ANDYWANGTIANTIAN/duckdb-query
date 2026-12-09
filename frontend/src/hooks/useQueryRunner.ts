@@ -9,12 +9,16 @@ import {
   type TableSource,
 } from "@/hooks/useQueryWorkspace";
 
+import type { ExecutionBatchInfo } from "@/types/queryWorkspace";
+
 export interface QueryRunnerExecuteOptions {
   requestId?: string;
   signal?: AbortSignal;
   isPreview?: boolean;
   /** 无系统 LIMIT 的基础 SQL(异步/导出用它才是真全量);见 LastQuery.baseSql */
   baseSql?: string;
+  propagateError?: boolean;
+  batch?: ExecutionBatchInfo;
 }
 
 export function useQueryRunner() {
@@ -26,7 +30,11 @@ export function useQueryRunner() {
       source?: TableSource,
       options?: QueryRunnerExecuteOptions
     ) => {
-      await workspace.handleQueryExecute(sql, source, { baseSql: options?.baseSql });
+      await workspace.handleQueryExecute(sql, source, {
+        ...(options?.baseSql !== undefined ? { baseSql: options.baseSql } : {}),
+        ...(options?.propagateError !== undefined ? { propagateError: options.propagateError } : {}),
+        ...(options?.batch !== undefined ? { batch: options.batch } : {}),
+      });
     },
     [workspace.handleQueryExecute]
   );

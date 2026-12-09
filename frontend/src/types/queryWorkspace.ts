@@ -46,6 +46,14 @@ export interface QueryResult {
   previewLimitApplied?: number | null;
 }
 
+export type ExecutionRecordStatus = 'running' | 'success' | 'error' | 'cancelled';
+
+export interface ExecutionBatchInfo {
+  batchId: string;
+  statementIndex: number;
+  statementTotal: number;
+}
+
 export interface ResultTabEntry {
   id: string;
   label: string;
@@ -55,4 +63,18 @@ export interface ResultTabEntry {
   result: QueryResult;
   /** 是否固定：固定的 Tab 不被「关闭其他/左侧/右侧」与超额淘汰移除，且排在最前 */
   pinned?: boolean;
+  /** 运行记录状态（默认成功或错误由 result.error 推导） */
+  status?: ExecutionRecordStatus;
+  /** 执行开始时间戳 (ms) */
+  startedAt?: number;
+  /** 执行完成时间戳 (ms) */
+  finishedAt?: number;
+  /** 多语句串行批次 ID 与序号 */
+  batchId?: string;
+  statementIndex?: number;
+  statementTotal?: number;
+  /** 备注 / SQL 摘要 */
+  remark?: string;
+  /** 执行日志明细 */
+  logs?: string[];
 }

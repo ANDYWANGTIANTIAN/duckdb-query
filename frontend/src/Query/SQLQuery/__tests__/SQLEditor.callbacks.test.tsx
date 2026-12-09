@@ -16,7 +16,10 @@ type ContentListener = (event: { changes: unknown[]; isFlush: boolean }) => void
 const stubState = vi.hoisted(() => {
   const registeredLanguages: Array<{ id: string }> = [];
   const commands = new Map<number, () => void>();
+  const actions = new Map<string, { id: string; label: string; run: () => void }>();
   let contentListeners: ContentListener[] = [];
+  let selectionListeners: Array<() => void> = [];
+  let scrollListeners: Array<() => void> = [];
   let currentValue = '';
   const makeSelection = (
     sl: number,
@@ -39,7 +42,10 @@ const stubState = vi.hoisted(() => {
   const reset = () => {
     registeredLanguages.length = 0;
     commands.clear();
+    actions.clear();
     contentListeners = [];
+    selectionListeners = [];
+    scrollListeners = [];
     currentValue = '';
     currentSelection = makeSelection(1, 1, 1, 1);
   };
@@ -47,6 +53,12 @@ const stubState = vi.hoisted(() => {
   const emitContentChange = (isFlush = false) => {
     for (const listener of [...contentListeners]) {
       listener({ changes: [], isFlush });
+    }
+  };
+
+  const emitSelectionChange = () => {
+    for (const listener of [...selectionListeners]) {
+      listener();
     }
   };
 
@@ -189,6 +201,7 @@ const stubState = vi.hoisted(() => {
     updateOptions,
     layout,
     getContentHeight: vi.fn(() => 120),
+    getScrolledVisiblePosition: vi.fn(() => null),
     getAction: vi.fn((_actionId: string) => ({
       run: actionRunMock,
     })),
@@ -196,7 +209,10 @@ const stubState = vi.hoisted(() => {
       commands.set(keybinding, handler);
       return `cmd-${keybinding}`;
     }),
-    addAction: vi.fn(() => ({ dispose: vi.fn() })),
+    addAction: vi.fn((desc: { id: string; label: string; run: () => void }) => {
+      actions.set(desc.id, desc);
+      return { dispose: vi.fn() };
+    }),
     onDidChangeModelContent: vi.fn((listener: ContentListener) => {
       contentListeners.push(listener);
       return {
@@ -208,6 +224,22 @@ const stubState = vi.hoisted(() => {
     onDidFocusEditorText: vi.fn(() => ({ dispose: vi.fn() })),
     onDidBlurEditorText: vi.fn(() => ({ dispose: vi.fn() })),
     onDidChangeCursorPosition: vi.fn(() => ({ dispose: vi.fn() })),
+    onDidChangeCursorSelection: vi.fn((listener: () => void) => {
+      selectionListeners.push(listener);
+      return {
+        dispose: () => {
+          selectionListeners = selectionListeners.filter((item) => item !== listener);
+        },
+      };
+    }),
+    onDidScrollChange: vi.fn((listener: () => void) => {
+      scrollListeners.push(listener);
+      return {
+        dispose: () => {
+          scrollListeners = scrollListeners.filter((item) => item !== listener);
+        },
+      };
+    }),
     onDidContentSizeChange: vi.fn(() => ({ dispose: vi.fn() })),
     getDomNode: vi.fn(() => null),
     dispose: editorDispose,
@@ -294,6 +326,7 @@ const stubState = vi.hoisted(() => {
     model,
     editorInstance,
     commands,
+    actions,
     defineTheme,
     setTheme,
     setModelMarkers,
@@ -303,6 +336,7 @@ const stubState = vi.hoisted(() => {
     actionRunMock,
     setSelectionRange: (sl: number, sc: number, el: number, ec: number) => {
       currentSelection = makeSelection(sl, sc, el, ec);
+      emitSelectionChange();
     },
     reset,
     simulateUserEdit: (nextValue: string) => {
@@ -536,5 +570,82 @@ describe('SQLEditor (Monaco)', () => {
     );
     expect(stubState.actionRunMock).toHaveBeenCalledTimes(1);
     expect(onFormat).toHaveBeenCalledTimes(1);
+  });
+
+  it('emits onSelectionChange, exposes getSelectionRequest, and registers context-menu run actions', () => {
+    const onSelectionChange = vi.fn();
+    const onExecute = vi.fn();
+    const apiRef = createRef<SQLEditorApi>();
+
+    render(
+      <SQLEditor
+        value={'SELECT 1 AS a;\nSELECT 2 AS b;'}
+        onSelectionChange={onSelectionChange}
+        onExecute={onExecute}
+        apiRef={apiRef}
+      />
+    );
+
+    // Highlight second line
+    act(() => {
+      stubState.setSelectionRange(2, 1, 2, 15);
+    });
+
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      hasSelection: true,
+      selectedSql: 'SELECT 2 AS b;',
+      startLineNumber: 2,
+      startColumn: 1,
+      endLineNumber: 2,
+      endColumn: 15,
+    });
+    expect(apiRef.current?.getSelectionRequest()).toEqual({
+      sql: 'SELECT 2 AS b;',
+      isPartial: true,
+      startLineNumber: 2,
+      startColumn: 1,
+    });
+
+    // Context menu actions registered and wired to execute selected/current/all
+    const runSelectionAction = stubState.actions.get('duckquery.runSelection');
+    const runCurrentAction = stubState.actions.get('duckquery.runCurrentStatement');
+    const runAllAction = stubState.actions.get('duckquery.runAll');
+    expect(runSelectionAction).toBeDefined();
+    expect(runCurrentAction).toBeDefined();
+    expect(runAllAction).toBeDefined();
+
+    act(() => {
+      runSelectionAction?.run();
+    });
+    expect(onExecute).toHaveBeenLastCalledWith({
+      sql: 'SELECT 2 AS b;',
+      isPartial: true,
+      startLineNumber: 2,
+      startColumn: 1,
+    });
+
+    act(() => {
+      runAllAction?.run();
+    });
+    expect(onExecute).toHaveBeenLastCalledWith({
+      sql: 'SELECT 1 AS a;\nSELECT 2 AS b;',
+      isPartial: false,
+      startLineNumber: 1,
+      startColumn: 1,
+    });
+
+    // Collapse selection
+    act(() => {
+      stubState.setSelectionRange(1, 1, 1, 1);
+    });
+    expect(apiRef.current?.getSelectionRequest()).toBeNull();
+    expect(onSelectionChange).toHaveBeenLastCalledWith({
+      hasSelection: false,
+      selectedSql: '',
+      startLineNumber: 1,
+      startColumn: 1,
+      endLineNumber: 1,
+      endColumn: 1,
+    });
   });
 });

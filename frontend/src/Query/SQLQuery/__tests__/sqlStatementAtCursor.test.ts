@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  extractSelectionSql,
   extractSqlToExecute,
   findStatementAtOffset,
+  offsetToLineColumn,
+  splitExecutableStatements,
   splitSqlStatementsWithOffsets,
 } from '../sqlStatementAtCursor';
 
@@ -139,5 +142,46 @@ describe('sqlStatementAtCursor', () => {
       startLineNumber: 1,
       startColumn: 1,
     });
+  });
+
+  it('converts offsets to 1-based line/column coordinates and returns null for whitespace-only selections', () => {
+    const text = 'SELECT 1;\r\n  SELECT 2;';
+    expect(offsetToLineColumn(text, 0)).toEqual({ lineNumber: 1, column: 1 });
+    expect(offsetToLineColumn(text, text.indexOf('SELECT 2'))).toEqual({
+      lineNumber: 2,
+      column: 3,
+    });
+
+    const api = createOffsetApi('SELECT 1;\n   \nSELECT 2;');
+    expect(
+      extractSelectionSql({
+        fullText: 'SELECT 1;\n   \nSELECT 2;',
+        selection: {
+          isEmpty: () => false,
+          startLineNumber: 2,
+          startColumn: 1,
+          endLineNumber: 2,
+          endColumn: 4,
+        },
+        getValueInRange: api.getValueInRange,
+      })
+    ).toBeNull();
+  });
+
+  it('splits executable semicolon-separated statements with shifted line/column bases', () => {
+    const selectionText = "  SELECT 'a;b';\n  -- skip; comment\n  SELECT 2;";
+    const items = splitExecutableStatements(selectionText, 4, 3);
+    expect(items).toEqual([
+      {
+        sql: "SELECT 'a;b'",
+        startLineNumber: 4,
+        startColumn: 5,
+      },
+      {
+        sql: '-- skip; comment\n  SELECT 2',
+        startLineNumber: 5,
+        startColumn: 3,
+      },
+    ]);
   });
 });

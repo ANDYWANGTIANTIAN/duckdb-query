@@ -6,7 +6,7 @@ export interface QueryResultSettings {
 const STORAGE_KEY = 'duckquery-query-result-settings';
 
 export const DEFAULT_QUERY_RESULT_SETTINGS: QueryResultSettings = {
-  retainQueryResults: false,
+  retainQueryResults: true,
 };
 
 export function loadQueryResultSettings(): QueryResultSettings {

@@ -221,6 +221,27 @@ export interface ExtractSqlParams {
   getPositionAt?: (offset: number) => { lineNumber: number; column: number };
 }
 
+/**
+ * 将 0-based UTF-16 字符偏移转换为 1-based 行列坐标。
+ */
+export function offsetToLineColumn(
+  text: string,
+  offset: number
+): { lineNumber: number; column: number } {
+  const clamped = Math.max(0, Math.min(offset, text.length));
+  let lineNumber = 1;
+  let column = 1;
+  for (let i = 0; i < clamped; i += 1) {
+    if (text[i] === '\n') {
+      lineNumber += 1;
+      column = 1;
+    } else if (text[i] !== '\r') {
+      column += 1;
+    }
+  }
+  return { lineNumber, column };
+}
+
 function advancePositionByText(
   startLineNumber: number,
   startColumn: number,
@@ -240,30 +261,74 @@ function advancePositionByText(
 }
 
 /**
+ * 仅提取当前非空高亮选区对应的 SQL 与起止位置；未选中或仅空白时返回 null。
+ */
+export function extractSelectionSql(
+  params: Pick<ExtractSqlParams, 'fullText' | 'selection' | 'getValueInRange'>
+): SQLExecuteRequest | null {
+  const { fullText, selection, getValueInRange } = params;
+  if (!selection || selection.isEmpty() || !getValueInRange) {
+    return null;
+  }
+
+  const rawSelected = getValueInRange(selection);
+  const leadingMatch = rawSelected.match(/^\s*/);
+  const leadingWs = leadingMatch ? leadingMatch[0] : '';
+  const trimmed = rawSelected.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const startPos = advancePositionByText(
+    selection.startLineNumber,
+    selection.startColumn,
+    leadingWs
+  );
+  return {
+    sql: trimmed,
+    isPartial: trimmed !== fullText.trim(),
+    startLineNumber: startPos.lineNumber,
+    startColumn: startPos.column,
+  };
+}
+
+export interface ExecutableStatementItem {
+  sql: string;
+  startLineNumber: number;
+  startColumn: number;
+}
+
+/**
+ * 按 `;` 切分为多条可执行语句，并换算每条语句在编辑器中的绝对起始行列（1-based）。
+ */
+export function splitExecutableStatements(
+  text: string,
+  baseStartLine = 1,
+  baseStartColumn = 1
+): ExecutableStatementItem[] {
+  const spans = splitSqlStatementsWithOffsets(text);
+  return spans.map((span) => {
+    const localPos = offsetToLineColumn(text, span.startOffset);
+    return {
+      sql: span.sql,
+      startLineNumber: baseStartLine + (localPos.lineNumber - 1),
+      startColumn:
+        localPos.lineNumber === 1
+          ? baseStartColumn + (localPos.column - 1)
+          : localPos.column,
+    };
+  });
+}
+
+/**
  * 从当前编辑器状态提取要执行的 SQL（选区优先 -> 多语句光标定位 -> 全文）。
  */
 export function extractSqlToExecute(params: ExtractSqlParams): SQLExecuteRequest {
-  const { fullText, selection, getValueInRange, position, getOffsetAt, getPositionAt } = params;
+  const { fullText, position, getOffsetAt, getPositionAt } = params;
 
-  if (selection && !selection.isEmpty() && getValueInRange) {
-    const rawSelected = getValueInRange(selection);
-    const leadingMatch = rawSelected.match(/^\s*/);
-    const leadingWs = leadingMatch ? leadingMatch[0] : '';
-    const trimmed = rawSelected.trim();
-
-    if (trimmed) {
-      const startPos = advancePositionByText(
-        selection.startLineNumber,
-        selection.startColumn,
-        leadingWs
-      );
-      return {
-        sql: trimmed,
-        isPartial: trimmed !== fullText.trim(),
-        startLineNumber: startPos.lineNumber,
-        startColumn: startPos.column,
-      };
-    }
+  const selected = extractSelectionSql(params);
+  if (selected) {
+    return selected;
   }
 
   if (position && getOffsetAt && getPositionAt) {

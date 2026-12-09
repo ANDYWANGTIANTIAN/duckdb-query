@@ -83,7 +83,11 @@ interface QueryTabsProps {
   onExecute: (
     sql: string,
     source?: TableSource,
-    options?: { baseSql?: string }
+    options?: {
+      baseSql?: string;
+      propagateError?: boolean;
+      batch?: import('@/types/queryWorkspace').ExecutionBatchInfo;
+    }
   ) => Promise<void>;
   onDisplayPreview?: UseQueryWorkspaceReturn['displayQueryPreview'];
   onRemoveTable?: (table: SelectedTable) => void;
@@ -290,17 +294,25 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   const [previewSource, setPreviewSource] = React.useState<TableSource | undefined>(undefined);
   const [isPreviewExecuting, setIsPreviewExecuting] = React.useState(false);
 
-  /** 回填目标：当前 SQL 标签 > 最近的 SQL 标签 > 新建 */
-  const resolveSqlTarget = React.useCallback((): string => {
+  /** 查找可复用的非 Quack SQL 标签（不触发激活） */
+  const findReusableSqlTab = React.useCallback((): string | null => {
     if (activeTabObj?.kind === 'sql' && activeTabObj.source?.type !== 'quack') return activeTabObj.id;
     const last = tabs.find((tab) => tab.id === lastSqlTabIdRef.current && tab.kind === 'sql' && tab.source?.type !== 'quack')
       ?? tabs.find((tab) => tab.kind === 'sql' && tab.source?.type !== 'quack');
-    if (last) {
-      activate(last.id);
-      return last.id;
+    return last?.id ?? null;
+  }, [activeTabObj, tabs]);
+
+  /** 回填目标：当前 SQL 标签 > 最近的 SQL 标签 > 新建 */
+  const resolveSqlTarget = React.useCallback((): string => {
+    const reusableId = findReusableSqlTab();
+    if (reusableId) {
+      if (reusableId !== activeTabObj?.id) {
+        activate(reusableId);
+      }
+      return reusableId;
     }
     return openTab('sql');
-  }, [activeTabObj, tabs, activate, openTab]);
+  }, [findReusableSqlTab, activeTabObj?.id, activate, openTab]);
 
   const openQuackQuery = React.useCallback((service: { id: string; name: string }, sql = '') => {
     const existing = sql.trim() ? tabs.find((tab) => tab.kind === 'sql'
@@ -330,7 +342,11 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   const handleLoadSQL = (
     sql: string,
     type: string = 'sql',
-    options?: { joinSnapshot?: GlobalHistoryItem['joinSnapshot']; source?: TableSource },
+    options?: {
+      joinSnapshot?: GlobalHistoryItem['joinSnapshot'];
+      source?: TableSource;
+      newTabIfDirty?: boolean;
+    },
     showPreviewDialog = true,
   ) => {
     if (options?.source?.type === 'quack' && options.source.connectionId) {
@@ -349,7 +365,22 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
       return;
     }
 
-    setPreviewTargetId(resolveSqlTarget());
+    let targetId: string;
+    if (options?.newTabIfDirty) {
+      const candidateId = findReusableSqlTab();
+      if (!candidateId || sqlDraftsRef.current[candidateId]?.trim()) {
+        targetId = openTab('sql');
+      } else {
+        if (candidateId !== activeTabObj?.id) {
+          activate(candidateId);
+        }
+        targetId = candidateId;
+      }
+    } else {
+      targetId = resolveSqlTarget();
+    }
+
+    setPreviewTargetId(targetId);
     setLoadedSqlPreview(sqlBody);
     setPreviewSeq((s) => s + 1);
     setPreviewDialogSql(sqlBody);
@@ -370,7 +401,9 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
     const offs = [
       registerWorkbenchCommand('newTab', (kind = 'sql') => void openTab(kind)),
       registerWorkbenchCommand('loadSql', (sql: string) => handleLoadRef.current(sql)),
-      registerWorkbenchCommand('openTableQuery', (sql: string) => handleLoadRef.current(sql, 'sql', undefined, false)),
+      registerWorkbenchCommand('openTableQuery', (sql: string) =>
+        handleLoadRef.current(sql, 'sql', { newTabIfDirty: true }, false)
+      ),
     ];
     if (activeTabObj?.kind !== 'sql') {
       const sqlOnly = () => toast.info(t('command.sqlOnly', '该操作用于 SQL 标签'));
@@ -422,7 +455,15 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   // 创建包装后的执行函数，自动记录到全局历史
   const createWrappedExecute = React.useCallback(
     (type: 'join' | 'set' | 'pivot' | 'sql') =>
-      async (sql: string, source?: TableSource, options?: { baseSql?: string }) => {
+      async (
+        sql: string,
+        source?: TableSource,
+        options?: {
+          baseSql?: string;
+          propagateError?: boolean;
+          batch?: import('@/types/queryWorkspace').ExecutionBatchInfo;
+        }
+      ) => {
         if (!onExecute) return;
         const startTime = Date.now();
         const joinSnapshot =

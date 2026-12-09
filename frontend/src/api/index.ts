@@ -158,6 +158,8 @@ export {
     getDuckDBTableDetail,
     getDuckDBTableStructure,
     getExternalTableStructure,
+    getDuckDBTableOverview,
+    getExternalTableOverview,
     type TableStructure,
     deleteDuckDBTable,
     refreshDuckDBTableMetadata,

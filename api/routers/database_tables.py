@@ -9,10 +9,16 @@ from core.common.exceptions import (
     ValidationError as APIValidationError,
 )
 from core.database.database_manager import db_manager
-from core.database.doris_source import doris_columns, doris_tables
+from core.database.doris_source import connect_doris, doris_columns, doris_tables
 from core.database.oracle_source import oracle_columns, oracle_schemas, oracle_tables
 from core.common.config_manager import config_manager
 from core.security.encryption import password_encryptor
+from core.services.table_overview_service import (
+    build_fallback_ddl,
+    get_duckdb_catalog_overview,
+    normalize_overview_column,
+    parse_human_size_to_bytes,
+)
 from utils.response_helpers import (
     create_success_response,
     create_list_response,
@@ -1328,4 +1334,547 @@ def get_table_details(connection_id: str, table_name: str, schema: str | None = 
             500,
             MessageCode.OPERATION_FAILED,
             f"Failed to get table details: {str(e)}",
+        )
+
+
+def _format_overview_ts(value) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    text = str(_safe_decode_value(value)).strip()
+    return text or None
+
+
+@router.get("/api/datasources/databases/{connection_id}/tables/overview", tags=["Database Management"])
+def get_external_table_overview(
+    connection_id: str,
+    table_name: str,
+    schema: str | None = None,
+):
+    """Get zero-scan table overview (columns, partitions, storage size, DDL) for an external database table."""
+    try:
+        app_config = config_manager.get_app_config()
+        connection = _require_connection(connection_id)
+        db_config = connection.params
+        db_type = (
+            connection.type.value
+            if hasattr(connection.type, "value")
+            else str(connection.type)
+        )
+
+        if db_type == "oracle":
+            target_schema = schema or "main"
+            columns = [
+                normalize_overview_column(col)
+                for col in oracle_columns(db_config, target_schema, table_name)
+            ]
+            ddl = build_fallback_ddl(
+                table_name,
+                columns,
+                schema=None if target_schema == "main" else target_schema,
+            )
+            return create_success_response(
+                data={
+                    "table_name": table_name,
+                    "schema": target_schema,
+                    "database": db_config.get("service_name"),
+                    "source_type": "oracle",
+                    "table_type": "TABLE",
+                    "table_comment": None,
+                    "column_count": len(columns),
+                    "columns": columns,
+                    "row_count": None,
+                    "row_count_estimated": False,
+                    "storage_size_bytes": None,
+                    "data_size_bytes": None,
+                    "index_size_bytes": None,
+                    "row_group_count": None,
+                    "created_at": None,
+                    "updated_at": None,
+                    "engine": "Oracle",
+                    "ddl": ddl,
+                    "partitions": [],
+                    "partition_note": None,
+                },
+                message_code=MessageCode.TABLE_RETRIEVED,
+            )
+
+        if db_type == "doris":
+            if schema and schema != db_config["database"]:
+                raise APIValidationError("Doris metadata supports only the configured database")
+            columns = [
+                normalize_overview_column(col)
+                for col in doris_columns(db_config, table_name)
+            ]
+            target_schema = db_config.get("database")
+            table_type = "TABLE"
+            engine = "Doris"
+            table_comment = None
+            row_count = None
+            data_size_bytes = None
+            index_size_bytes = None
+            storage_size_bytes = None
+            created_at = None
+            updated_at = None
+            ddl = None
+            partitions = []
+
+            try:
+                from sqlglot import exp as sqlglot_exp
+
+                ident = sqlglot_exp.to_identifier(table_name, quoted=True).sql(dialect="doris")
+                with connect_doris(db_config) as conn, conn.cursor() as cursor:
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT TABLE_TYPE, ENGINE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH,
+                                   CREATE_TIME, UPDATE_TIME, TABLE_COMMENT
+                            FROM information_schema.TABLES
+                            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                            """,
+                            (target_schema, table_name),
+                        )
+                        meta_row = cursor.fetchone()
+                        if meta_row:
+                            if meta_row[0] and "VIEW" in str(meta_row[0]).upper():
+                                table_type = "VIEW"
+                            if meta_row[1]:
+                                engine = str(_safe_decode_value(meta_row[1]))
+                            if meta_row[2] is not None:
+                                row_count = int(meta_row[2])
+                            if meta_row[3] is not None:
+                                data_size_bytes = int(meta_row[3])
+                            if meta_row[4] is not None:
+                                index_size_bytes = int(meta_row[4])
+                            if data_size_bytes is not None or index_size_bytes is not None:
+                                storage_size_bytes = (data_size_bytes or 0) + (index_size_bytes or 0)
+                            created_at = _format_overview_ts(meta_row[5])
+                            updated_at = _format_overview_ts(meta_row[6])
+                            if meta_row[7]:
+                                table_comment = str(_safe_decode_value(meta_row[7])) or None
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("Doris table overview metadata skipped for %s: %s", table_name, exc)
+
+                    try:
+                        cursor.execute(f"SHOW CREATE TABLE {ident}")
+                        ddl_row = cursor.fetchone()
+                        if ddl_row and len(ddl_row) > 1 and ddl_row[1]:
+                            ddl = str(_safe_decode_value(ddl_row[1])).strip()
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("Doris SHOW CREATE TABLE skipped for %s: %s", table_name, exc)
+
+                    try:
+                        cursor.execute(f"SHOW PARTITIONS FROM {ident}")
+                        part_rows = cursor.fetchall() or []
+                        headers = [
+                            str(desc[0]).lower()
+                            for desc in (cursor.description or [])
+                        ]
+                        for prow in part_rows:
+                            row_map = dict(zip(headers, prow))
+                            part_name = row_map.get("partitionname") or (prow[1] if len(prow) > 1 else None)
+                            if not part_name:
+                                continue
+                            expr_val = row_map.get("range") or row_map.get("list") or row_map.get("partitionkey")
+                            raw_rows = row_map.get("rowcount")
+                            raw_size = row_map.get("datasize")
+                            partitions.append(
+                                {
+                                    "name": str(_safe_decode_value(part_name)),
+                                    "expression": str(_safe_decode_value(expr_val)) if expr_val is not None else None,
+                                    "row_count": int(raw_rows) if raw_rows is not None and str(raw_rows).isdigit() else None,
+                                    "data_size_bytes": parse_human_size_to_bytes(raw_size),
+                                }
+                            )
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("Doris SHOW PARTITIONS skipped for %s: %s", table_name, exc)
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                logger.debug("Doris extended overview skipped for %s: %s", table_name, exc)
+
+            return create_success_response(
+                data={
+                    "table_name": table_name,
+                    "schema": target_schema,
+                    "database": target_schema,
+                    "source_type": "doris",
+                    "table_type": table_type,
+                    "table_comment": table_comment,
+                    "column_count": len(columns),
+                    "columns": columns,
+                    "row_count": row_count,
+                    "row_count_estimated": row_count is not None,
+                    "storage_size_bytes": storage_size_bytes,
+                    "data_size_bytes": data_size_bytes,
+                    "index_size_bytes": index_size_bytes,
+                    "row_group_count": None,
+                    "created_at": created_at,
+                    "updated_at": updated_at,
+                    "engine": engine,
+                    "ddl": ddl or build_fallback_ddl(table_name, columns, table_type=table_type),
+                    "partitions": partitions,
+                    "partition_note": None,
+                },
+                message_code=MessageCode.TABLE_RETRIEVED,
+            )
+
+        if db_type == "mysql":
+            import pymysql
+
+            username = db_config.get("user") or db_config.get("username")
+            if not username:
+                raise APIValidationError("Missing username parameter (user or username)")
+
+            password = db_config.get("password", "")
+            if password_encryptor.is_encrypted(password):
+                password = password_encryptor.decrypt_password(password)
+
+            conn = pymysql.connect(
+                host=db_config.get("host", "localhost"),
+                port=int(db_config.get("port", 3306)),
+                user=username,
+                password=password,
+                database=db_config["database"],
+                charset="utf8mb4",
+                connect_timeout=app_config.db_connect_timeout,
+                read_timeout=app_config.db_read_timeout,
+                write_timeout=app_config.db_write_timeout,
+            )
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(f"SHOW FULL COLUMNS FROM {_quote_mysql_identifier(table_name)}")
+                    columns = [
+                        normalize_overview_column(
+                            {
+                                "name": _safe_decode_value(col_row[0]),
+                                "type": _safe_decode_value(col_row[1]),
+                                "null": _safe_decode_value(col_row[3]),
+                                "key": _safe_decode_value(col_row[4]),
+                                "default": _safe_decode_value(col_row[5]),
+                                "comment": _safe_decode_value(col_row[8]) if len(col_row) > 8 else None,
+                            }
+                        )
+                        for col_row in (cursor.fetchall() or [])
+                    ]
+
+                    target_db = db_config["database"]
+                    table_type = "TABLE"
+                    engine = "MySQL"
+                    row_count = None
+                    data_size_bytes = None
+                    index_size_bytes = None
+                    storage_size_bytes = None
+                    created_at = None
+                    updated_at = None
+                    table_comment = None
+
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT TABLE_TYPE, ENGINE, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH,
+                                   CREATE_TIME, UPDATE_TIME, TABLE_COMMENT
+                            FROM information_schema.TABLES
+                            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s
+                            """,
+                            (target_db, table_name),
+                        )
+                        meta_row = cursor.fetchone()
+                        if meta_row:
+                            if meta_row[0] and "VIEW" in str(meta_row[0]).upper():
+                                table_type = "VIEW"
+                            if meta_row[1]:
+                                engine = str(_safe_decode_value(meta_row[1]))
+                            if meta_row[2] is not None:
+                                row_count = int(meta_row[2])
+                            if meta_row[3] is not None:
+                                data_size_bytes = int(meta_row[3])
+                            if meta_row[4] is not None:
+                                index_size_bytes = int(meta_row[4])
+                            if data_size_bytes is not None or index_size_bytes is not None:
+                                storage_size_bytes = (data_size_bytes or 0) + (index_size_bytes or 0)
+                            created_at = _format_overview_ts(meta_row[5])
+                            updated_at = _format_overview_ts(meta_row[6])
+                            if meta_row[7]:
+                                table_comment = str(_safe_decode_value(meta_row[7])) or None
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("MySQL table metadata skipped for %s: %s", table_name, exc)
+
+                    partitions = []
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT PARTITION_NAME, PARTITION_METHOD, PARTITION_EXPRESSION,
+                                   PARTITION_DESCRIPTION, TABLE_ROWS, DATA_LENGTH, INDEX_LENGTH
+                            FROM information_schema.PARTITIONS
+                            WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND PARTITION_NAME IS NOT NULL
+                            ORDER BY PARTITION_ORDINAL_POSITION
+                            """,
+                            (target_db, table_name),
+                        )
+                        for prow in (cursor.fetchall() or []):
+                            method = _safe_decode_value(prow[1]) or ""
+                            expr = _safe_decode_value(prow[2]) or ""
+                            desc = _safe_decode_value(prow[3]) or ""
+                            expr_parts = [p for p in [f"{method}({expr})" if expr else method, desc] if p]
+                            p_data = int(prow[5]) if prow[5] is not None else None
+                            p_idx = int(prow[6]) if prow[6] is not None else None
+                            p_size = (p_data or 0) + (p_idx or 0) if (p_data is not None or p_idx is not None) else None
+                            partitions.append(
+                                {
+                                    "name": str(_safe_decode_value(prow[0])),
+                                    "expression": " = ".join(expr_parts) if expr_parts else None,
+                                    "row_count": int(prow[4]) if prow[4] is not None else None,
+                                    "data_size_bytes": p_size,
+                                }
+                            )
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("MySQL partition metadata skipped for %s: %s", table_name, exc)
+
+                    ddl = None
+                    try:
+                        cursor.execute(f"SHOW CREATE TABLE {_quote_mysql_identifier(table_name)}")
+                        ddl_row = cursor.fetchone()
+                        if ddl_row and len(ddl_row) > 1 and ddl_row[1]:
+                            ddl = str(_safe_decode_value(ddl_row[1])).strip()
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("MySQL SHOW CREATE TABLE skipped for %s: %s", table_name, exc)
+
+                    return create_success_response(
+                        data={
+                            "table_name": table_name,
+                            "schema": target_db,
+                            "database": target_db,
+                            "source_type": "mysql",
+                            "table_type": table_type,
+                            "table_comment": table_comment,
+                            "column_count": len(columns),
+                            "columns": columns,
+                            "row_count": row_count,
+                            "row_count_estimated": row_count is not None,
+                            "storage_size_bytes": storage_size_bytes,
+                            "data_size_bytes": data_size_bytes,
+                            "index_size_bytes": index_size_bytes,
+                            "row_group_count": None,
+                            "created_at": created_at,
+                            "updated_at": updated_at,
+                            "engine": engine,
+                            "ddl": ddl or build_fallback_ddl(table_name, columns, table_type=table_type),
+                            "partitions": partitions,
+                            "partition_note": None,
+                        },
+                        message_code=MessageCode.TABLE_RETRIEVED,
+                    )
+            finally:
+                conn.close()
+
+        if db_type == "postgresql":
+            import psycopg2
+
+            username = db_config.get("user") or db_config.get("username")
+            if not username:
+                raise APIValidationError("Missing username parameter (user or username)")
+
+            password = db_config.get("password", "")
+            if password_encryptor.is_encrypted(password):
+                password = password_encryptor.decrypt_password(password)
+
+            conn = psycopg2.connect(
+                host=db_config.get("host", "localhost"),
+                port=int(db_config.get("port", 5432)),
+                user=username,
+                password=password,
+                database=db_config["database"],
+                connect_timeout=app_config.db_connect_timeout,
+            )
+            try:
+                with conn.cursor() as cursor:
+                    target_schema = schema or db_config.get("schema", "public")
+                    cursor.execute(
+                        """
+                        SELECT
+                            c.column_name,
+                            pg_catalog.format_type(a.atttypid, a.atttypmod) AS full_type,
+                            c.is_nullable,
+                            c.column_default,
+                            pgd.description AS comment
+                        FROM information_schema.columns c
+                        LEFT JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+                        LEFT JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
+                        LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name
+                        LEFT JOIN pg_catalog.pg_description pgd ON pgd.objoid = t.oid AND pgd.objsubid = c.ordinal_position
+                        WHERE c.table_name = %s AND c.table_schema = %s
+                        ORDER BY c.ordinal_position
+                        """,
+                        (table_name, target_schema),
+                    )
+                    columns_data = cursor.fetchall() or []
+
+                    key_map = {}
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT kcu.column_name, tco.constraint_type
+                            FROM information_schema.table_constraints tco
+                            JOIN information_schema.key_column_usage kcu
+                                 ON kcu.constraint_name = tco.constraint_name
+                                 AND kcu.table_schema = tco.table_schema
+                            WHERE kcu.table_name = %s AND kcu.table_schema = %s
+                            AND tco.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+                            """,
+                            (table_name, target_schema),
+                        )
+                        for k_row in (cursor.fetchall() or []):
+                            if k_row[1] == "PRIMARY KEY":
+                                key_map[k_row[0]] = "PRI"
+                            elif k_row[1] == "UNIQUE" and k_row[0] not in key_map:
+                                key_map[k_row[0]] = "UNI"
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("PostgreSQL key lookup skipped for %s: %s", table_name, exc)
+
+                    columns = [
+                        normalize_overview_column(
+                            {
+                                "name": col_row[0],
+                                "type": col_row[1],
+                                "null": col_row[2],
+                                "key": key_map.get(col_row[0], ""),
+                                "default": col_row[3],
+                                "comment": col_row[4] if len(col_row) > 4 else None,
+                            }
+                        )
+                        for col_row in columns_data
+                    ]
+
+                    table_type = "TABLE"
+                    row_count = None
+                    storage_size_bytes = None
+                    data_size_bytes = None
+                    index_size_bytes = None
+                    table_comment = None
+
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT c.relkind, c.reltuples,
+                                   pg_total_relation_size(c.oid),
+                                   pg_table_size(c.oid),
+                                   pg_indexes_size(c.oid),
+                                   pg_catalog.obj_description(c.oid, 'pg_class')
+                            FROM pg_catalog.pg_class c
+                            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                            WHERE n.nspname = %s AND c.relname = %s
+                            """,
+                            (target_schema, table_name),
+                        )
+                        rel_row = cursor.fetchone()
+                        if rel_row:
+                            relkind = str(rel_row[0] or "r")
+                            if relkind in ("v", "m"):
+                                table_type = "VIEW"
+                            elif relkind == "p":
+                                table_type = "PARTITIONED TABLE"
+                            if rel_row[1] is not None and float(rel_row[1]) >= 0:
+                                row_count = int(rel_row[1])
+                            if relkind != "v":
+                                storage_size_bytes = int(rel_row[2]) if rel_row[2] is not None else None
+                                data_size_bytes = int(rel_row[3]) if rel_row[3] is not None else None
+                                index_size_bytes = int(rel_row[4]) if rel_row[4] is not None else None
+                            if rel_row[5]:
+                                table_comment = str(rel_row[5])
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("PostgreSQL relation stats skipped for %s: %s", table_name, exc)
+
+                    partitions = []
+                    try:
+                        cursor.execute(
+                            """
+                            SELECT child.relname,
+                                   pg_catalog.pg_get_expr(child.relpartbound, child.oid),
+                                   child.reltuples,
+                                   pg_total_relation_size(child.oid)
+                            FROM pg_catalog.pg_inherits i
+                            JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent
+                            JOIN pg_catalog.pg_namespace pn ON pn.oid = parent.relnamespace
+                            JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid
+                            WHERE pn.nspname = %s AND parent.relname = %s
+                            ORDER BY child.relname
+                            """,
+                            (target_schema, table_name),
+                        )
+                        for prow in (cursor.fetchall() or []):
+                            p_rows = int(prow[2]) if prow[2] is not None and float(prow[2]) >= 0 else None
+                            partitions.append(
+                                {
+                                    "name": str(prow[0]),
+                                    "expression": str(prow[1]) if prow[1] is not None else None,
+                                    "row_count": p_rows,
+                                    "data_size_bytes": int(prow[3]) if prow[3] is not None else None,
+                                }
+                            )
+                    except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.debug("PostgreSQL partition lookup skipped for %s: %s", table_name, exc)
+
+                    ddl = build_fallback_ddl(
+                        table_name,
+                        columns,
+                        schema=target_schema,
+                        table_type=table_type,
+                    )
+                    return create_success_response(
+                        data={
+                            "table_name": table_name,
+                            "schema": target_schema,
+                            "database": db_config["database"],
+                            "source_type": "postgresql",
+                            "table_type": table_type,
+                            "table_comment": table_comment,
+                            "column_count": len(columns),
+                            "columns": columns,
+                            "row_count": row_count,
+                            "row_count_estimated": row_count is not None,
+                            "storage_size_bytes": storage_size_bytes,
+                            "data_size_bytes": data_size_bytes,
+                            "index_size_bytes": index_size_bytes,
+                            "row_group_count": None,
+                            "created_at": None,
+                            "updated_at": None,
+                            "engine": "PostgreSQL",
+                            "ddl": ddl,
+                            "partitions": partitions,
+                            "partition_note": None,
+                        },
+                        message_code=MessageCode.TABLE_RETRIEVED,
+                    )
+            finally:
+                conn.close()
+
+        if db_type in ("sqlite", "duckdb"):
+            con, db_path = _open_attached_file_database(connection_id, db_type, db_config)
+            try:
+                overview = get_duckdb_catalog_overview(
+                    con,
+                    table_name,
+                    database_name=_FILE_DB_PROBE_ALIAS,
+                    schema_name=schema or "main",
+                    source_type=db_type,
+                    engine="SQLite" if db_type == "sqlite" else "DuckDB",
+                )
+                overview["database"] = db_path
+                return create_success_response(
+                    data=overview,
+                    message_code=MessageCode.TABLE_RETRIEVED,
+                )
+            finally:
+                con.close()
+
+        raise APIValidationError(f"Unsupported database type: {db_type}")
+
+    except BaseAPIException:
+        raise
+    except Exception as exc:
+        logger.error("Failed to get external table overview: %s", str(exc))
+        return error_json_response(
+            500,
+            MessageCode.OPERATION_FAILED,
+            f"Failed to get external table overview: {str(exc)}",
         )

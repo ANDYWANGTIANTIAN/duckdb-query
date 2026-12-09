@@ -20,6 +20,8 @@ import { Separator } from '@/components/ui/separator';
 export interface SQLToolbarProps {
   /** 执行回调 */
   onExecute?: () => void;
+  /** 当存在选区时，从下拉菜单运行全部语句 */
+  onExecuteAll?: () => void;
   /** 取消回调 */
   onCancel?: () => void;
   /** 异步执行回调 */
@@ -29,6 +31,12 @@ export interface SQLToolbarProps {
   /** 保存回调 */
   onSave?: () => void;
 
+  /** 是否存在非空文本选区（触发「部分运行」） */
+  hasSelection?: boolean;
+  /** 可执行语句总数 */
+  statementCount?: number;
+  /** 多语句串行执行进度 */
+  batchProgress?: { current: number; total: number } | null;
   /** 是否正在执行 */
   isExecuting?: boolean;
   /** 是否正在取消 */
@@ -47,8 +55,12 @@ export interface SQLToolbarProps {
 
 interface QueryExecutionButtonsProps {
   onExecute?: () => void;
+  onExecuteAll?: () => void;
   onCancel?: () => void;
   onSaveTable?: () => void;
+  hasSelection?: boolean;
+  statementCount?: number;
+  batchProgress?: { current: number; total: number } | null;
   isExecuting?: boolean;
   isCancelling?: boolean;
   disabled?: boolean;
@@ -56,36 +68,80 @@ interface QueryExecutionButtonsProps {
 }
 
 /** One execute/save flow shared by SQL, JOIN, set and pivot workspaces. */
-export function QueryExecutionButtons({ onExecute, onCancel, onSaveTable, isExecuting = false,
-  isCancelling = false, disabled = false, saveDisabled = false }: QueryExecutionButtonsProps) {
+export function QueryExecutionButtons({
+  onExecute,
+  onExecuteAll,
+  onCancel,
+  onSaveTable,
+  hasSelection = false,
+  statementCount,
+  batchProgress = null,
+  isExecuting = false,
+  isCancelling = false,
+  disabled = false,
+  saveDisabled = false,
+}: QueryExecutionButtonsProps) {
   const { t } = useTranslation('common');
   const saveTable = IS_DEMO ? undefined : onSaveTable;
   const cancelling = isExecuting && !!onCancel;
+  const showRunAll = hasSelection && !!onExecuteAll;
+  const hasDropdown = !isExecuting && (!!saveTable || showRunAll);
+
+  const primaryLabel = cancelling
+    ? batchProgress && batchProgress.total > 1
+      ? t('query.sql.cancelBatch', {
+          current: batchProgress.current,
+          total: batchProgress.total,
+          defaultValue: '取消 ({{current}}/{{total}})',
+        })
+      : t('query.cancel', '取消')
+    : hasSelection
+      ? t('query.sql.runSelection', '部分运行')
+      : t('query.execute', '执行');
+
+  const tooltipLabel = cancelling
+    ? t('query.sql.cancelTooltip', '取消当前查询')
+    : hasSelection
+      ? t('query.sql.runSelectionTooltip', '运行选中的 SQL 语句 (Ctrl+Enter)')
+      : statementCount && statementCount > 1
+        ? t('query.sql.runAllTooltip', {
+            count: statementCount,
+            defaultValue: '串行执行全部 {{count}} 条语句',
+          })
+        : t('query.execute', '执行');
+
   return <div className="flex shrink-0 items-center" data-aligned-row>
     <TooltipProvider delayDuration={300}>
       <Tooltip>
         <TooltipTrigger asChild>
           <Button variant={cancelling ? 'secondary' : 'run'} size="sm"
-            className={cn('h-7 gap-1.5', saveTable && !isExecuting && 'rounded-r-none')}
+            className={cn('h-7 gap-1.5', hasDropdown && 'rounded-r-none')}
             onClick={cancelling ? onCancel : onExecute}
             disabled={cancelling ? isCancelling : disabled || isExecuting}>
             {isExecuting ? (cancelling && !isCancelling ? <StopCircle className="size-3.5" /> : <Loader2 className="size-3.5 animate-spin" />) : <Play className="size-3.5" />}
-            {t(cancelling ? 'query.cancel' : 'query.execute', cancelling ? '取消' : '执行')}
+            {primaryLabel}
           </Button>
         </TooltipTrigger>
-        <TooltipContent><p>{cancelling ? t('query.sql.cancelTooltip', '取消当前查询') : t('query.execute', '执行')}</p></TooltipContent>
+        <TooltipContent><p>{tooltipLabel}</p></TooltipContent>
       </Tooltip>
-      {saveTable && !isExecuting && <DropdownMenu>
+      {hasDropdown && <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <Button variant="run" size="icon" className="h-7 w-7 rounded-l-none border-l border-current/20"
-            aria-label={t('query.sql.runOptions', '执行方式')} disabled={disabled || saveDisabled}>
+            aria-label={t('query.sql.runOptions', '执行方式')} disabled={disabled || (saveDisabled && !showRunAll)}>
             <ChevronDown className="size-3.5" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start">
-          <DropdownMenuItem onSelect={saveTable} className="gap-2">
-            <Database className="size-4" />{t('async.dialog.title', '保存为表')}
-          </DropdownMenuItem>
+          {showRunAll && (
+            <DropdownMenuItem onSelect={onExecuteAll} className="gap-2">
+              <Play className="size-4" />{t('query.sql.runAll', '运行全部语句')}
+            </DropdownMenuItem>
+          )}
+          {saveTable && (
+            <DropdownMenuItem onSelect={saveTable} className="gap-2">
+              <Database className="size-4" />{t('async.dialog.title', '保存为表')}
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>}
     </TooltipProvider>
@@ -107,11 +163,15 @@ function formatExecutionTime(ms: number): string {
  */
 export const SQLToolbar: React.FC<SQLToolbarProps> = ({
   onExecute,
+  onExecuteAll,
   onCancel,
   onAsyncExecute,
   onFormat,
   onSave,
 
+  hasSelection = false,
+  statementCount,
+  batchProgress = null,
   isExecuting = false,
   isCancelling = false,
   disableExecute = false,
@@ -135,8 +195,18 @@ export const SQLToolbar: React.FC<SQLToolbarProps> = ({
       {/* 左侧：主要操作 */}
       <div className="flex min-w-0 flex-wrap items-center gap-1">
         <TooltipProvider delayDuration={300}>
-          <QueryExecutionButtons onExecute={onExecute} onCancel={onCancel} onSaveTable={asyncExecute}
-            isExecuting={isExecuting} isCancelling={isCancelling} disabled={disableExecute} />
+          <QueryExecutionButtons
+            onExecute={onExecute}
+            onExecuteAll={onExecuteAll}
+            onCancel={onCancel}
+            onSaveTable={asyncExecute}
+            hasSelection={hasSelection}
+            statementCount={statementCount}
+            batchProgress={batchProgress}
+            isExecuting={isExecuting}
+            isCancelling={isCancelling}
+            disabled={disableExecute}
+          />
 
           {/* 分隔符 - 只在两组按钮都存在时显示 */}
           {(asyncExecute || isExecuting) && (onFormat || save) && (

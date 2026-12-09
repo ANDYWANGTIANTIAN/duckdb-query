@@ -1,34 +1,29 @@
 import * as React from 'react';
 import { forwardRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, Database, Table2, Plus, ChevronRight } from 'lucide-react';
+import { QueryClientContext } from '@tanstack/react-query';
+import { Check, Copy, Database, Table2, Plus, Code2, FileCode2, Loader2 } from 'lucide-react';
 import { Checkbox } from '@/components/ui/checkbox';
-import { Button } from '@/components/ui/button';
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from '@/components/ui/tooltip';
 import { TableContextMenu } from './ContextMenu';
-import { TableColumns } from './TableColumns';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import { queueWorkbenchCommand } from '../workbenchCommands';
 import { generateExternalTableReference } from '@/utils/sqlUtils';
+import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
+import { DEFAULT_MAX_QUERY_ROWS } from '@/constants/queryLimits';
+import { APP_CONFIG_QUERY_KEY, type AppConfig } from '@/hooks/useAppConfig';
+import {
+  buildTableOverviewQueryKey,
+  fetchTableOverviewQueryFn,
+  TABLE_OVERVIEW_STALE_TIME_MS,
+} from '@/hooks/useTableOverview';
 import { getIndentClass } from './TreeNode';
 
-/**
- * TableItem 组件
- * 
- * 数据表项，支持单选和多选模式
- * 
- * Features:
- * - 单选模式：单击选中
- * - 多选模式：checkbox 选择
- * - 选中状态样式（bg-primary/10 + border-l-2）
- * - 显示行数信息
- * - 右键菜单支持
- * - 支持 DuckDB 表和外部数据库表
- * - 外部表显示数据库类型图标
- */
-
-/**
- * 数据库类型配置
- */
 /**
  * 获取表图标(外部表用数据库图标;类型信息由父级连接节点表达,不再逐表加徽标)
  */
@@ -43,8 +38,10 @@ interface TableItemProps {
   table: SelectedTableObject;
   rowCount?: number;
   isSelected: boolean;
+  isInspected?: boolean;
   selectionMode?: 'single' | 'multiple';
   onSelect: (table: SelectedTableObject) => void;
+  onInspect?: (table: SelectedTableObject) => void;
   onPreview?: (table: SelectedTableObject) => void;
   onProfile?: (table: SelectedTableObject) => void;
   onDelete?: (tableName: string) => void;
@@ -60,47 +57,50 @@ interface TableItemProps {
 
 interface TableItemButtonProps {
   isSelected: boolean;
+  isInspected?: boolean;
   disabled: boolean;
   onClick: (e: React.MouseEvent) => void;
   onDoubleClick?: (e: React.MouseEvent) => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
   children: React.ReactNode;
-  className?: string; // Add className prop
+  className?: string;
 }
 
-/**
- * 内部按钮组件 - 使用 forwardRef 以支持 Radix UI 的 asChild
- */
-const TableItemButton = forwardRef<
-  HTMLDivElement,
-  TableItemButtonProps
->(({ isSelected, disabled, onClick, onKeyDown, children, className, ...props }, ref) => (
-  <div
-    ref={ref}
-    role="button"
-    tabIndex={disabled ? -1 : 0}
-    onClick={onClick}
-    onKeyDown={onKeyDown}
-    className={[
-      'group w-full rounded-lg px-3 py-2 text-left text-sm transition-colors',
-      'hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2',
-      isSelected ? 'border-l-2 border-primary bg-primary/10' : 'border-l-2 border-transparent',
-      disabled ? 'cursor-not-allowed opacity-50 hover:bg-transparent' : 'cursor-pointer',
-      className, // Apply additional className
-    ].filter(Boolean).join(' ')}
-    {...props}
-  >
-    {children}
-  </div>
-));
+const TableItemButton = forwardRef<HTMLDivElement, TableItemButtonProps>(
+  ({ isSelected, isInspected, disabled, onClick, onKeyDown, children, className, ...props }, ref) => (
+    <div
+      ref={ref}
+      role="button"
+      tabIndex={disabled ? -1 : 0}
+      onClick={onClick}
+      onKeyDown={onKeyDown}
+      className={[
+        'group relative w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors',
+        'hover:bg-accent focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2',
+        isSelected || isInspected
+          ? 'border-l-2 border-primary bg-primary/10'
+          : 'border-l-2 border-transparent',
+        disabled ? 'cursor-not-allowed opacity-50 hover:bg-transparent' : 'cursor-pointer',
+        className,
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      {...props}
+    >
+      {children}
+    </div>
+  )
+);
 TableItemButton.displayName = 'TableItemButton';
 
 export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
   table,
   rowCount,
   isSelected,
+  isInspected = false,
   selectionMode = 'single',
   onSelect,
+  onInspect,
   onPreview,
   onProfile,
   onDelete,
@@ -113,12 +113,13 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
   onBatchToggle,
 }, _ref) => {
   const { t } = useTranslation('common');
+  const queryClient = React.useContext(QueryClientContext);
   const tableIcon = React.useMemo(() => getTableIcon(table), [table]);
   const [nameCopied, setNameCopied] = React.useState(false);
-  const [columnsExpanded, setColumnsExpanded] = React.useState(false);
-  const columnsId = React.useId();
+  const [selectCopied, setSelectCopied] = React.useState(false);
+  const [ddlCopied, setDdlCopied] = React.useState(false);
+  const [ddlLoading, setDdlLoading] = React.useState(false);
 
-  // 复制表名:阻止冒泡以免触发行选中;失败静默(剪贴板权限等)
   const handleCopyName = React.useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
     try {
@@ -130,20 +131,72 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
     }
   }, [table.name]);
 
-  // 高亮搜索匹配的文本
+  const handleCopySelectSql = React.useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const { qualifiedName } = generateExternalTableReference(table);
+    const maxRows =
+      queryClient?.getQueryData<AppConfig>(APP_CONFIG_QUERY_KEY)?.maxQueryRows ??
+      DEFAULT_MAX_QUERY_ROWS;
+    const selectSql = `SELECT * FROM ${qualifiedName} LIMIT ${maxRows};`;
+    try {
+      await navigator.clipboard.writeText(selectSql);
+      setSelectCopied(true);
+      window.setTimeout(() => setSelectCopied(false), 1500);
+      showSuccessToast(
+        t,
+        'COPY_SELECT_SQL',
+        t('dataSource.copySelectSuccess', '已复制 SELECT 语句到剪贴板')
+      );
+    } catch (error) {
+      showErrorToast(
+        t,
+        error as Error,
+        t('dataSource.copyFailed', '复制失败')
+      );
+    }
+  }, [queryClient, t, table]);
+
+  const handleCopyDdl = React.useCallback(async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (ddlLoading) return;
+    setDdlLoading(true);
+    try {
+      const overview = queryClient
+        ? await queryClient.fetchQuery({
+            queryKey: buildTableOverviewQueryKey(table),
+            queryFn: () => fetchTableOverviewQueryFn(table),
+            staleTime: TABLE_OVERVIEW_STALE_TIME_MS,
+          })
+        : await fetchTableOverviewQueryFn(table);
+      await navigator.clipboard.writeText(overview.ddl);
+      setDdlCopied(true);
+      window.setTimeout(() => setDdlCopied(false), 1500);
+      showSuccessToast(
+        t,
+        'COPY_DDL',
+        t('dataSource.copyDdlSuccess', '已复制建表 DDL 到剪贴板')
+      );
+    } catch (error) {
+      showErrorToast(
+        t,
+        error as Error,
+        t('dataSource.copyDdlFailed', '获取或复制 DDL 失败')
+      );
+    } finally {
+      setDdlLoading(false);
+    }
+  }, [ddlLoading, queryClient, t, table]);
+
   const highlightText = (text: string, query: string) => {
     if (!query) return text;
-
-    // 转义正则特殊字符，避免输入 (、[、* 等字符时报错
     const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
     try {
       const parts = text.split(new RegExp(`(${escapedQuery})`, 'gi'));
       return (
         <>
           {parts.map((part, i) =>
             part.toLowerCase() === query.toLowerCase() ? (
-              <mark key={i} className="rounded bg-yellow-400/40 text-foreground font-medium px-0.5">
+              <mark key={i} className="rounded bg-warning-bg text-foreground font-medium px-0.5">
                 {part}
               </mark>
             ) : (
@@ -153,31 +206,27 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
         </>
       );
     } catch {
-      // 如果正则构造仍然失败，返回原文本
       return text;
     }
   };
+
   const handleClick = React.useCallback((e: React.MouseEvent) => {
     if (disabled) return;
-    // A double-click selects once before opening SQL, rather than toggling a JOIN table twice.
     if (!batchMode && e.detail > 1) return;
-    // 批量删除模式：行点击切换删除勾选
     if (batchMode) {
       if ((e.target as HTMLElement).closest('[role="checkbox"]')) return;
       onBatchToggle?.(table);
       return;
     }
-    // 如果是多选模式且点击的是 checkbox，不处理（让 checkbox 自己处理）
     if (selectionMode === 'multiple' && (e.target as HTMLElement).closest('[role="checkbox"]')) {
       return;
     }
     onSelect(table);
-  }, [disabled, batchMode, onBatchToggle, selectionMode, onSelect, table]);
+    onInspect?.(table);
+  }, [disabled, batchMode, onBatchToggle, selectionMode, onSelect, onInspect, table]);
 
   const handlePreview = React.useCallback(() => {
-    if (onPreview) {
-      onPreview(table);
-    }
+    onPreview?.(table);
   }, [onPreview, table]);
 
   const handlePreviewSQL = React.useCallback(() => {
@@ -186,15 +235,11 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
   }, [table]);
 
   const handleProfile = React.useCallback(() => {
-    if (onProfile) {
-      onProfile(table);
-    }
+    onProfile?.(table);
   }, [onProfile, table]);
 
-  // 外部表不能删除（只能删除 DuckDB 表）
   const canDelete = table.source === 'duckdb';
 
-  // 处理键盘事件（支持 Enter 和 Space 键选择）
   const handleKeyDown = React.useCallback((e: React.KeyboardEvent) => {
     if (disabled || e.target !== e.currentTarget) return;
     if (e.key === 'Enter' || e.key === ' ') {
@@ -203,11 +248,11 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
         onBatchToggle?.(table);
       } else {
         onSelect(table);
+        onInspect?.(table);
       }
     }
-  }, [disabled, batchMode, onBatchToggle, onSelect, table]);
+  }, [disabled, batchMode, onBatchToggle, onSelect, onInspect, table]);
 
-  // Checkbox 回调 - 使用 useCallback 避免每次渲染创建新函数
   const handleCheckboxChange = React.useCallback(() => {
     onSelect(table);
   }, [onSelect, table]);
@@ -216,8 +261,12 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
     e.stopPropagation();
   }, []);
 
+  const stopDoubleClick = React.useCallback((e: React.MouseEvent) => {
+    e.stopPropagation();
+  }, []);
+
   return (
-    <><TableContextMenu
+    <TableContextMenu
       table={table}
       canDelete={canDelete}
       onPreview={handlePreview}
@@ -226,9 +275,9 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
       onDelete={onDelete}
       onImport={onImport}
     >
-      {/* 使用 forwardRef 的内部组件，支持 Radix UI 的 asChild ref 传递 */}
       <TableItemButton
         isSelected={batchMode ? batchChecked : isSelected}
+        isInspected={!batchMode && isInspected}
         disabled={disabled}
         onClick={handleClick}
         onDoubleClick={(event) => {
@@ -237,16 +286,9 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
           handlePreviewSQL();
         }}
         onKeyDown={handleKeyDown}
-        className={getIndentClass(level)} // 应用缩进样式
+        className={getIndentClass(level)}
       >
         <div className="flex items-center gap-2">
-          {!batchMode && <Button variant="quiet" size="sm" className="size-4 shrink-0 p-0" disabled={disabled}
-            aria-label={t(columnsExpanded ? 'dataSource.collapseFields' : 'dataSource.expandFields', { name: table.name })}
-            aria-expanded={columnsExpanded} aria-controls={columnsId}
-            onClick={event => { event.stopPropagation(); setColumnsExpanded(!columnsExpanded); }}>
-            <ChevronRight className={`size-4 ${columnsExpanded ? 'rotate-90' : ''}`} />
-          </Button>}
-          {/* 批量删除模式：显示删除勾选框 */}
           {batchMode ? (
             <Checkbox
               checked={batchChecked}
@@ -263,15 +305,12 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
             />
           )}
 
-          {/* 表图标 - 根据数据源类型显示不同图标 */}
           {tableIcon}
 
-          {/* 表信息 */}
           <div className="flex-1 min-w-0">
             <div className="flex items-center font-medium text-foreground">
               <span className="truncate">{highlightText(table.name, searchQuery)}</span>
             </div>
-            {/* 外部表不显示行数（无法准确获取） */}
             {rowCount !== undefined && table.source !== 'external' && (
               <div className="text-xs text-muted-foreground mt-0.5">
                 {t('common.tableRowCount', { count: rowCount, defaultValue: '{{count}} 行' })}
@@ -279,36 +318,113 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
             )}
           </div>
 
-          {!batchMode && <button
-            type="button"
-            disabled={disabled}
-            onClick={(event) => {
-              event.stopPropagation();
-              queueWorkbenchCommand('insertText', generateExternalTableReference(table).qualifiedName);
-            }}
-            title={t('common.insertTableName')}
-            aria-label={t('common.insertTableName')}
-            className="shrink-0 rounded p-1 text-muted-foreground opacity-100 sm:opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground"
-          ><Plus className="h-3.5 w-3.5" /></button>}
-          {/* 复制表名：悬停/聚焦时可见 */}
-          <button
-            type="button"
-            onClick={handleCopyName}
-            title={t('common.copyTableName', '复制表名')}
-            aria-label={t('common.copyTableName', '复制表名')}
-            className="shrink-0 rounded p-1 text-muted-foreground opacity-100 sm:opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground"
-          >
-            {nameCopied ? (
-              <Check className="h-3.5 w-3.5 text-primary" />
-            ) : (
-              <Copy className="h-3.5 w-3.5" />
-            )}
-          </button>
+          {!batchMode && (
+            <TooltipProvider delayDuration={300}>
+              <div
+                className="sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 z-10 flex shrink-0 items-center gap-0.5 rounded-md border border-border/60 bg-surface/95 px-1 py-0.5 shadow-xs backdrop-blur-xs opacity-100 sm:opacity-0 sm:pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={stopDoubleClick}
+              >
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={handleCopySelectSql}
+                      onDoubleClick={stopDoubleClick}
+                      aria-label={t('dataSource.copySelectSql', '复制 SELECT 语句')}
+                      title={t('dataSource.copySelectSql', '复制 SELECT 语句')}
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {selectCopied ? (
+                        <Check className="h-3.5 w-3.5 text-primary" />
+                      ) : (
+                        <Code2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>{t('dataSource.copySelectSql', '复制 SELECT 语句')}</p>
+                  </TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={disabled || ddlLoading}
+                      onClick={handleCopyDdl}
+                      onDoubleClick={stopDoubleClick}
+                      aria-label={t('dataSource.copyDdl', '复制 DDL')}
+                      title={t('dataSource.copyDdl', '复制 DDL')}
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                    >
+                      {ddlLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : ddlCopied ? (
+                        <Check className="h-3.5 w-3.5 text-primary" />
+                      ) : (
+                        <FileCode2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>{t('dataSource.copyDdl', '复制 DDL')}</p>
+                  </TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      disabled={disabled}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        queueWorkbenchCommand(
+                          'insertText',
+                          generateExternalTableReference(table).qualifiedName
+                        );
+                      }}
+                      onDoubleClick={stopDoubleClick}
+                      aria-label={t('common.insertTableName')}
+                      title={t('common.insertTableName')}
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>{t('common.insertTableName')}</p>
+                  </TooltipContent>
+                </Tooltip>
+
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={handleCopyName}
+                      onDoubleClick={stopDoubleClick}
+                      aria-label={t('common.copyTableName', '复制表名')}
+                      title={t('common.copyTableName', '复制表名')}
+                      className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+                    >
+                      {nameCopied ? (
+                        <Check className="h-3.5 w-3.5 text-primary" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <p>{t('common.copyTableName', '复制表名')}</p>
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+            </TooltipProvider>
+          )}
         </div>
       </TableItemButton>
     </TableContextMenu>
-      {columnsExpanded && !batchMode && !disabled && <div id={columnsId} className="ml-3 border-l border-border pl-2"><TableColumns table={table} /></div>}
-    </>
   );
 });
 TableItem.displayName = 'TableItem';

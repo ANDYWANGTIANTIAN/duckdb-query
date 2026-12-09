@@ -23,6 +23,7 @@ import { showSuccessToast, showErrorToast } from '@/utils/toastHelpers';
 import type { SelectedTable, SelectedTableObject } from '@/types/SelectedTable';
 import { TreeSection } from './TreeSection';
 import { TableItem } from './TableItem';
+import { TableDetailDrawer } from './TableDetailDrawer';
 import { DatabaseConnectionNode } from './DatabaseConnectionNode';
 import { QuackServicesPanel } from '@/Quack';
 import { queueWorkbenchCommand } from '@/Query/workbenchCommands';
@@ -71,6 +72,31 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
   const { t } = useTranslation('common');
   const [searchQuery, setSearchQuery] = React.useState('');
   const [debouncedSearch, setDebouncedSearch] = React.useState('');
+  const [inspectedTable, setInspectedTable] = React.useState<SelectedTableObject | null>(null);
+  const [detailHeight, setDetailHeight] = React.useState(300);
+  const panelContainerRef = React.useRef<HTMLDivElement>(null);
+
+  const handleStartDetailResize = React.useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startHeight = detailHeight;
+    const maxAllowed = panelContainerRef.current
+      ? Math.max(220, Math.floor(panelContainerRef.current.getBoundingClientRect().height * 0.7))
+      : 480;
+
+    const handleMouseMove = (moveEvent: MouseEvent) => {
+      const delta = startY - moveEvent.clientY;
+      const next = Math.min(maxAllowed, Math.max(180, startHeight + delta));
+      setDetailHeight(next);
+    };
+    const handleMouseUp = () => {
+      document.removeEventListener('mousemove', handleMouseMove);
+      document.removeEventListener('mouseup', handleMouseUp);
+    };
+    document.addEventListener('mousemove', handleMouseMove);
+    document.addEventListener('mouseup', handleMouseUp);
+  }, [detailHeight]);
+
   React.useEffect(() => {
     if (focusedConnection || focusedTable) { setSearchQuery(''); setDebouncedSearch(''); }
   }, [focusedConnection, focusedTable]);
@@ -106,6 +132,9 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
         // 等待删除操作完成，捕获可能的错误
         await onDelete(tableName);
       }
+      setInspectedTable((current) =>
+        current && current.source === 'duckdb' && current.name === tableName ? null : current
+      );
       // 删除成功后才刷新缓存
       await invalidateAfterTableDelete(queryClient);
       showSuccessToast(t, 'TABLE_DELETED', t('dataSource.tableDeletedRefreshed'));
@@ -201,6 +230,11 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
       const results = await Promise.allSettled(names.map((name) => deleteDuckDBTable(name)));
       const failed = results.filter((r) => r.status === 'rejected').length;
       const succeeded = names.length - failed;
+      setInspectedTable((current) =>
+        current && current.source === 'duckdb' && selectedForDelete.has(current.name)
+          ? null
+          : current
+      );
       await invalidateAfterTableDelete(queryClient);
       if (failed === 0) {
         showSuccessToast(t, 'TABLE_DELETED', t('dataSource.batchDeleteSuccess', { count: succeeded }));
@@ -219,7 +253,7 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
   }, [selectedForDelete, queryClient, t, exitBatchMode]);
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-col border-r border-border bg-surface">
+    <div ref={panelContainerRef} className="flex h-full min-h-0 min-w-0 flex-col border-r border-border bg-surface">
       {/* 搜索栏 - 与右侧标签页高度对齐 */}
       <div className="h-12 border-b border-border flex items-center px-2 shrink-0">
         <div className="relative w-full">
@@ -262,7 +296,9 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
                     key={connection.id}
                     connection={connection}
                     selectedTables={selectedTables}
+                    inspectedTable={inspectedTable}
                     onTableSelect={onTableSelect}
+                    onInspectTable={setInspectedTable}
                     selectionMode={selectionMode}
                     onPreview={onPreview}
                     onImport={onImport}
@@ -310,8 +346,10 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
                           table={tableObj}
                           rowCount={table.row_count}
                           isSelected={isTableSelected(tableObj, selectedTables)}
+                          isInspected={isTableSelected(tableObj, inspectedTable ? [inspectedTable] : [])}
                           selectionMode={selectionMode}
                           onSelect={onTableSelect}
+                          onInspect={setInspectedTable}
                           onPreview={onPreview}
                           onProfile={onProfile}
                           onDelete={handleDelete}
@@ -341,8 +379,10 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
                           table={tableObj}
                           rowCount={table.row_count}
                           isSelected={isTableSelected(tableObj, selectedTables)}
+                          isInspected={isTableSelected(tableObj, inspectedTable ? [inspectedTable] : [])}
                           selectionMode={selectionMode}
                           onSelect={onTableSelect}
+                          onInspect={setInspectedTable}
                           onPreview={onPreview}
                           onProfile={onProfile}
                           onDelete={handleDelete}
@@ -359,6 +399,16 @@ export const DataSourcePanel: React.FC<DataSourcePanelProps> = ({
         {!IS_DEMO && <div className="px-2 pb-2"><QuackServicesPanel mode="tree" search={debouncedSearch}
           onOpenQuery={(service, sql) => queueWorkbenchCommand('openQuackQuery', service, sql)} /></div>}
       </div>
+
+      {/* 下方表详情栏（字段 / 分区 / 详情） */}
+      {inspectedTable && (
+        <TableDetailDrawer
+          table={inspectedTable}
+          height={detailHeight}
+          onClose={() => setInspectedTable(null)}
+          onStartResize={handleStartDetailResize}
+        />
+      )}
 
       {/* 底部操作按钮 */}
       <div className={batchMode ? "grid shrink-0 grid-cols-2 items-center gap-1 border-t border-border p-2" : "flex h-12 shrink-0 items-center gap-1 border-t border-border px-2"}>

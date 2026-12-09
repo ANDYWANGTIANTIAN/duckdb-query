@@ -9,7 +9,7 @@
 import { apiClient, handleApiError, normalizeResponse } from './client';
 import { normalizeConnectionId } from './databaseSchemasApi';
 import { IS_DEMO } from '@/demo/isDemo';
-import type { TableInfo, TableDetail, NormalizedResponse } from './types';
+import type { TableInfo, TableDetail, TableOverview, NormalizedResponse } from './types';
 
 export type TableStructure = Pick<TableDetail, 'table_name' | 'columns' | 'column_count'>;
 
@@ -25,6 +25,64 @@ export async function getExternalTableStructure(connectionId: string, tableName:
     if (schema) params.set('schema', schema);
     const response = await apiClient.get(`/api/datasources/databases/${normalizeConnectionId(connectionId)}/tables/detail?${params}`);
     return normalizeResponse<TableStructure>(response).data;
+}
+
+/** Read zero-scan catalog overview (columns, storage size, DDL) for a DuckDB table or view. */
+export async function getDuckDBTableOverview(tableName: string): Promise<TableOverview> {
+    if (IS_DEMO) {
+        const { runWasm } = await import('@/demo/wasmEngine');
+        const quoted = `"${tableName.replace(/"/g, '""')}"`;
+        const described = await runWasm(`DESCRIBE ${quoted}`);
+        const columns = (described.data ?? []).map((row) => ({
+            name: String(row.column_name ?? ''),
+            type: String(row.column_type ?? 'VARCHAR'),
+            nullable: String(row.null ?? 'YES').toUpperCase() !== 'NO',
+            key: row.key ? String(row.key) : null,
+            default: row.default != null ? String(row.default) : null,
+            comment: null,
+        }));
+        const ddlCols = columns
+            .map((c) => `  "${c.name.replace(/"/g, '""')}" ${c.type}${c.nullable === false ? ' NOT NULL' : ''}`)
+            .join(',\n');
+        return {
+            table_name: tableName,
+            schema: 'main',
+            database: 'memory',
+            source_type: 'duckdb',
+            table_type: 'TABLE',
+            table_comment: null,
+            column_count: columns.length,
+            columns,
+            row_count: null,
+            row_count_estimated: false,
+            storage_size_bytes: null,
+            data_size_bytes: null,
+            index_size_bytes: null,
+            row_group_count: null,
+            created_at: null,
+            updated_at: null,
+            engine: 'DuckDB-Wasm',
+            ddl: `CREATE TABLE ${quoted} (\n${ddlCols}\n);`,
+            partitions: [],
+            partition_note: 'duckdb_row_groups',
+        };
+    }
+    const response = await apiClient.get(`/api/duckdb/tables/${encodeURIComponent(tableName)}/overview`);
+    return normalizeResponse<TableOverview>(response).data;
+}
+
+/** Read zero-scan catalog overview (columns, partitions, storage size, DDL) for an external table. */
+export async function getExternalTableOverview(
+    connectionId: string,
+    tableName: string,
+    schema?: string
+): Promise<TableOverview> {
+    const params = new URLSearchParams({ table_name: tableName });
+    if (schema) params.set('schema', schema);
+    const response = await apiClient.get(
+        `/api/datasources/databases/${normalizeConnectionId(connectionId)}/tables/overview?${params.toString()}`
+    );
+    return normalizeResponse<TableOverview>(response).data;
 }
 
 type DuckDBTableListItem = {

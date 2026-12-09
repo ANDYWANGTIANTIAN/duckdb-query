@@ -10,8 +10,9 @@ import { TableItem } from './TableItem';
 import { useSchemas } from '@/hooks/useSchemas';
 import { useSchemaTables } from '@/hooks/useSchemaTables';
 import { TABLE_COLUMNS_QUERY_KEY } from '@/hooks/useTableColumns';
+import { TABLE_OVERVIEW_QUERY_KEY } from '@/hooks/useTableOverview';
 import type { DatabaseConnection } from '@/hooks/useDatabaseConnections';
-import type { SelectedTable } from '@/types/SelectedTable';
+import type { SelectedTable, SelectedTableObject } from '@/types/SelectedTable';
 import { createExternalTable, isTableSelected } from '@/utils/tableUtils';
 import { showSuccessToast, showErrorToast } from '@/utils/toastHelpers';
 import {
@@ -24,7 +25,9 @@ import {
 interface DatabaseConnectionNodeProps {
   connection: DatabaseConnection;
   selectedTables: SelectedTable[];
+  inspectedTable?: SelectedTableObject | null;
   onTableSelect: (table: SelectedTable) => void;
+  onInspectTable?: (table: SelectedTableObject) => void;
   selectionMode?: 'single' | 'multiple';
   onPreview?: (table: SelectedTable) => void;
   onImport?: (table: SelectedTable) => void;
@@ -65,7 +68,9 @@ const getStatusIndicator = (
 export const DatabaseConnectionNode: React.FC<DatabaseConnectionNodeProps> = ({
   connection,
   selectedTables,
+  inspectedTable = null,
   onTableSelect,
+  onInspectTable,
   selectionMode = 'single',
   onPreview,
   onImport,
@@ -125,6 +130,10 @@ export const DatabaseConnectionNode: React.FC<DatabaseConnectionNodeProps> = ({
           queryKey: TABLE_COLUMNS_QUERY_KEY,
           predicate: query => query.queryKey[2] === connection.id,
         }),
+        queryClient.invalidateQueries({
+          queryKey: TABLE_OVERVIEW_QUERY_KEY,
+          predicate: query => query.queryKey[2] === connection.id,
+        }),
       ]);
       showSuccessToast(t, 'CONNECTION_REFRESHED', t('dataSource.refreshConnectionSuccess', { name: connection.name }));
     } catch (error) {
@@ -179,7 +188,9 @@ export const DatabaseConnectionNode: React.FC<DatabaseConnectionNodeProps> = ({
                 schema={schema}
                 level={level + 1}
                 selectedTables={selectedTables}
+                inspectedTable={inspectedTable}
                 onTableSelect={onTableSelect}
+                onInspectTable={onInspectTable}
                 selectionMode={selectionMode}
                 onPreview={onPreview}
                 onImport={onImport}
@@ -209,8 +220,10 @@ export const DatabaseConnectionNode: React.FC<DatabaseConnectionNodeProps> = ({
                     table={tableObj}
                     rowCount={table.row_count}
                     isSelected={isTableSelected(tableObj, selectedTables)}
+                    isInspected={isTableSelected(tableObj, inspectedTable ? [inspectedTable] : [])}
                     selectionMode={selectionMode}
                     onSelect={onTableSelect}
+                    onInspect={onInspectTable}
                     onPreview={onPreview}
                     onImport={onImport}
                     searchQuery={searchQuery}

@@ -20,6 +20,7 @@ import { normalizeSelectedTable } from '../utils/tableUtils';
 import type { JoinWorkspaceSnapshot } from '@/Query/JoinQuery/joinWorkspaceSnapshot';
 import type {
   AttachDatabase,
+  ExecutionBatchInfo,
   LastQuery,
   QueryResult,
   ResultTabEntry,
@@ -39,6 +40,7 @@ import {
 
 export type {
   AttachDatabase,
+  ExecutionBatchInfo,
   TableSource,
   LastQuery,
   QueryResult,
@@ -51,7 +53,15 @@ export interface JoinRestoreRequest {
 }
 
 export interface UseQueryWorkspaceReturn {
-  activeExecution: { requestId: string; key: string; startedAt: number } | null;
+  activeExecution: {
+    requestId: string;
+    key: string;
+    startedAt: number;
+    remote: boolean;
+    sql: string;
+    batch?: ExecutionBatchInfo;
+    isRefresh?: boolean;
+  } | null;
   moveToBackground: () => Promise<string | undefined>;
   selectedTables: Record<string, SelectedTable[]>;
   currentTab: string;
@@ -74,7 +84,7 @@ export interface UseQueryWorkspaceReturn {
   handleQueryExecute: (
     sql: string,
     source?: TableSource,
-    options?: { baseSql?: string }
+    options?: { baseSql?: string; propagateError?: boolean; batch?: ExecutionBatchInfo }
   ) => Promise<void>;
   refreshActiveResult: () => Promise<void>;
   /** 仅刷新指定结果 Tab（默认当前选中 Tab） */
@@ -85,6 +95,7 @@ export interface UseQueryWorkspaceReturn {
   closeResultTabsToLeftOf: (id: string) => void;
   closeResultTabsToRightOf: (id: string) => void;
   toggleResultTabPinById: (id: string) => void;
+  clearUnpinnedResultTabs: () => void;
   displayQueryPreview: (
     response: {
       pushdown?: PushdownInfo | null;
@@ -106,6 +117,33 @@ export interface UseQueryWorkspaceReturn {
   joinRestoreRequest: JoinRestoreRequest | null;
   restoreJoinWorkspace: (snapshot: JoinWorkspaceSnapshot) => void;
   clearJoinRestoreRequest: () => void;
+}
+
+function formatLogTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function buildSqlSnippetRemark(sql: string): string {
+  return sql.replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
+function isCancelledExecutionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const err = error as { name?: string; code?: string; message?: string };
+  if (err.name === 'AbortError' || err.name === 'CanceledError') {
+    return true;
+  }
+  if (err.code === 'ERR_CANCELED' || err.code === 'ABORTED' || err.code === 'CANCELLED') {
+    return true;
+  }
+  const msg = (err.message || '').toLowerCase();
+  return msg.includes('abort') || msg.includes('cancel');
 }
 
 const isSameTable = (a: SelectedTable, b: SelectedTable): boolean => {
@@ -176,6 +214,9 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
     key: string;
     startedAt: number;
     remote: boolean;
+    sql: string;
+    batch?: ExecutionBatchInfo;
+    isRefresh?: boolean;
   } | null>(null);
   const [isResultLoading, setIsResultLoading] = useState(false);
 
@@ -332,12 +373,67 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
     []
   );
 
+  const buildSuccessLogs = useCallback(
+    (
+      sql: string,
+      source: TableSource,
+      response: Parameters<typeof buildQueryResult>[0],
+      startedAt: number,
+      finishedAt: number,
+      batch?: ExecutionBatchInfo
+    ): string[] => {
+      const rowCount = response.data?.length ?? 0;
+      const durationMs =
+        response.execTime ?? response.execution_time_ms ?? Math.max(0, finishedAt - startedAt);
+      const batchTag = batch ? ` (${batch.statementIndex}/${batch.statementTotal})` : '';
+      const logs = [
+        `[${formatLogTime(startedAt)}] ${t('query.result.records.logStarted', '开始执行')}${batchTag} [${source.type}]`,
+        `SQL: ${sql.trim()}`,
+        `[${formatLogTime(finishedAt)}] ${t('query.result.records.logSucceeded', '执行成功：返回 {{count}} 行，耗时 {{duration}} ms', {
+          count: rowCount,
+          duration: durationMs,
+        })}`,
+      ];
+      if (response.preview_limit_applied) {
+        logs.push(
+          `[${formatLogTime(finishedAt)}] ${t('query.result.records.logPreviewLimit', '系统自动限制预览行数：{{limit}} 行', {
+            limit: response.preview_limit_applied,
+          })}`
+        );
+      }
+      return logs;
+    },
+    [t]
+  );
+
+  const buildErrorLogs = useCallback(
+    (
+      sql: string,
+      source: TableSource,
+      errorMessage: string,
+      startedAt: number,
+      finishedAt: number,
+      batch?: ExecutionBatchInfo
+    ): string[] => {
+      const batchTag = batch ? ` (${batch.statementIndex}/${batch.statementTotal})` : '';
+      return [
+        `[${formatLogTime(startedAt)}] ${t('query.result.records.logStarted', '开始执行')}${batchTag} [${source.type}]`,
+        `SQL: ${sql.trim()}`,
+        `[${formatLogTime(finishedAt)}] ${t('query.result.records.logFailed', '执行失败：{{message}}', {
+          message: errorMessage,
+        })}`,
+      ];
+    },
+    [t]
+  );
+
   const commitSuccessfulResult = useCallback(
     (
       sql: string,
       source: TableSource,
       response: Parameters<typeof buildQueryResult>[0],
-      baseSql?: string
+      baseSql?: string,
+      meta?: { startedAt?: number; batch?: ExecutionBatchInfo }
     ) => {
       const result = buildQueryResult(response);
       const query: LastQuery = {
@@ -348,11 +444,31 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       const slotLabel = deriveSingleResultSlotLabel(sql);
 
       if (retainQueryResults) {
+        const finishedAt = Date.now();
+        const startedAt = meta?.startedAt ?? finishedAt;
         resultTabSequenceRef.current += 1;
         const id = crypto.randomUUID();
         const seq = resultTabSequenceRef.current;
         const label = t('query.result.tabLabel', { n: seq });
-        const entry: ResultTabEntry = { id, label, labelSeq: seq, query, result };
+        const entry: ResultTabEntry = {
+          id,
+          label,
+          labelSeq: seq,
+          query,
+          result,
+          status: 'success',
+          startedAt,
+          finishedAt,
+          ...(meta?.batch
+            ? {
+                batchId: meta.batch.batchId,
+                statementIndex: meta.batch.statementIndex,
+                statementTotal: meta.batch.statementTotal,
+              }
+            : {}),
+          remark: buildSqlSnippetRemark(sql),
+          logs: buildSuccessLogs(sql, query.source, response, startedAt, finishedAt, meta?.batch),
+        };
         setResultTabs((prev) => appendResultTab(prev, entry));
         setActiveResultTabId(id);
       } else {
@@ -365,7 +481,54 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       const rowCount = response.data?.length ?? 0;
       showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: rowCount }));
     },
-    [buildQueryResult, retainQueryResults, t]
+    [buildQueryResult, buildSuccessLogs, retainQueryResults, t]
+  );
+
+  const commitFailedResult = useCallback(
+    (
+      sql: string,
+      source: TableSource,
+      error: Error,
+      startedAt: number,
+      batch?: ExecutionBatchInfo
+    ) => {
+      if (!retainQueryResults) return;
+      const finishedAt = Date.now();
+      resultTabSequenceRef.current += 1;
+      const id = crypto.randomUUID();
+      const seq = resultTabSequenceRef.current;
+      const label = t('query.result.tabLabel', { n: seq });
+      const query: LastQuery = { sql, source };
+      const errorResult: QueryResult = {
+        data: null,
+        columns: null,
+        loading: false,
+        error,
+        execTime: Math.max(0, finishedAt - startedAt),
+      };
+      const entry: ResultTabEntry = {
+        id,
+        label,
+        labelSeq: seq,
+        query,
+        result: errorResult,
+        status: 'error',
+        startedAt,
+        finishedAt,
+        ...(batch
+          ? {
+              batchId: batch.batchId,
+              statementIndex: batch.statementIndex,
+              statementTotal: batch.statementTotal,
+            }
+          : {}),
+        remark: buildSqlSnippetRemark(sql),
+        logs: buildErrorLogs(sql, source, error.message, startedAt, finishedAt, batch),
+      };
+      setResultTabs((prev) => appendResultTab(prev, entry));
+      setActiveResultTabId(id);
+    },
+    [buildErrorLogs, retainQueryResults, t]
   );
 
   const updateActiveTabResult = useCallback(
@@ -374,7 +537,8 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       source: TableSource,
       response: Parameters<typeof buildQueryResult>[0],
       tabId: string,
-      baseSql?: string
+      baseSql?: string,
+      meta?: { startedAt?: number }
     ) => {
       const result = buildQueryResult(response);
       const query: LastQuery = {
@@ -384,9 +548,23 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       };
 
       if (retainQueryResults) {
+        const finishedAt = Date.now();
+        const startedAt = meta?.startedAt ?? finishedAt;
+        const logs = buildSuccessLogs(sql, query.source, response, startedAt, finishedAt);
         setResultTabs((prev) =>
           prev.map((tab) =>
-            tab.id === tabId ? { ...tab, query, result } : tab
+            tab.id === tabId
+              ? {
+                  ...tab,
+                  query,
+                  result,
+                  status: 'success',
+                  startedAt,
+                  finishedAt,
+                  remark: tab.remark || buildSqlSnippetRemark(sql),
+                  logs,
+                }
+              : tab
           )
         );
       } else {
@@ -401,7 +579,7 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       const rowCount = response.data?.length ?? 0;
       showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: rowCount }));
     },
-    [buildQueryResult, retainQueryResults, t]
+    [buildQueryResult, buildSuccessLogs, retainQueryResults, t]
   );
 
   const activeTabEntry = useMemo(
@@ -476,12 +654,27 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
     async (
       sql: string,
       source?: TableSource,
-      options?: { refresh?: boolean; tabId?: string; baseSql?: string; propagateError?: boolean }
+      options?: {
+        refresh?: boolean;
+        tabId?: string;
+        baseSql?: string;
+        propagateError?: boolean;
+        batch?: ExecutionBatchInfo;
+      }
     ) => {
       const querySource: TableSource = source || { type: 'duckdb' };
       const { requestId, key, signal } = beginQueryExecution(options);
       if (querySource.type === 'quack') quackRequestIdsRef.current.add(requestId);
-      setActiveExecution({ requestId, key, startedAt: Date.now(), remote: querySource.type !== 'duckdb' });
+      const startedAt = Date.now();
+      setActiveExecution({
+        requestId,
+        key,
+        startedAt,
+        remote: querySource.type !== 'duckdb',
+        sql,
+        batch: options?.batch,
+        isRefresh: !!options?.refresh,
+      });
       // 该请求所属槽位是否已被更新的请求取代（同一 Tab 又刷新了一次）——只按本
       // 槽位判断，不看全局，这样其它 Tab 的并发请求不会误伤本请求（回归 #10）
       const isStale = () => latestRequestByKeyRef.current.get(key) !== requestId || signal.aborted;
@@ -495,9 +688,12 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
         }
 
         if (options?.refresh && options.tabId) {
-          updateActiveTabResult(sql, querySource, response, options.tabId, options?.baseSql);
+          updateActiveTabResult(sql, querySource, response, options.tabId, options?.baseSql, { startedAt });
         } else {
-          commitSuccessfulResult(sql, querySource, response, options?.baseSql);
+          commitSuccessfulResult(sql, querySource, response, options?.baseSql, {
+            startedAt,
+            batch: options?.batch,
+          });
         }
         setLastFailure(null);
       } catch (error) {
@@ -509,11 +705,23 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
         setIsResultLoading(false);
 
         if (retainQueryResults && options?.refresh && options.tabId) {
+          const finishedAt = Date.now();
+          const errorLogs = buildErrorLogs(
+            sql,
+            querySource,
+            (error as Error).message,
+            startedAt,
+            finishedAt
+          );
           setResultTabs((prev) =>
             prev.map((tab) =>
               tab.id === options.tabId
                 ? {
                     ...tab,
+                    status: 'error',
+                    startedAt,
+                    finishedAt,
+                    logs: errorLogs,
                     result: {
                       ...tab.result,
                       loading: false,
@@ -523,7 +731,11 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
                 : tab
             )
           );
-        } else if (!retainQueryResults) {
+        } else if (retainQueryResults) {
+          if (!isCancelledExecutionError(error) && cancellingRequestIdRef.current !== requestId) {
+            commitFailedResult(sql, querySource, error as Error, startedAt, options?.batch);
+          }
+        } else {
           setSingleResult({
             data: null,
             columns: null,
@@ -545,7 +757,16 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
         setActiveExecution((current) => current?.requestId === requestId ? null : current);
       }
     },
-    [beginQueryExecution, commitSuccessfulResult, retainQueryResults, runSqlQuery, t, updateActiveTabResult]
+    [
+      beginQueryExecution,
+      buildErrorLogs,
+      commitFailedResult,
+      commitSuccessfulResult,
+      retainQueryResults,
+      runSqlQuery,
+      t,
+      updateActiveTabResult,
+    ]
   );
 
   const moveToBackground = useCallback(async () => {
@@ -590,8 +811,15 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
   }, [activeExecution]);
 
   const handleQueryExecute = useCallback(
-    async (sql: string, source?: TableSource, options?: { baseSql?: string }) => {
-      await executeQuery(sql, source, { ...options, propagateError: source?.type === 'quack' });
+    async (
+      sql: string,
+      source?: TableSource,
+      options?: { baseSql?: string; propagateError?: boolean; batch?: ExecutionBatchInfo }
+    ) => {
+      await executeQuery(sql, source, {
+        ...options,
+        propagateError: options?.propagateError ?? source?.type === 'quack',
+      });
     },
     [executeQuery]
   );
@@ -713,6 +941,20 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
   const toggleResultTabPinById = useCallback((id: string) => {
     setResultTabs((prev) => toggleResultTabPin(prev, id));
   }, []);
+
+  const clearUnpinnedResultTabs = useCallback(() => {
+    setResultTabs((prev) => {
+      const next = prev.filter((tab) => tab.pinned);
+      freeRemovedTabSlots(prev, next);
+      setActiveResultTabId((current) => {
+        if (current && next.some((tab) => tab.id === current)) {
+          return current;
+        }
+        return next[0]?.id ?? null;
+      });
+      return next;
+    });
+  }, [freeRemovedTabSlots]);
 
   const restoreSqlTables = useCallback((tables: SelectedTable[]) => {
     setSelectedTables((prev) => ({ ...prev, sql: tables }));
@@ -894,6 +1136,7 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
     closeResultTabsToLeftOf,
     closeResultTabsToRightOf,
     toggleResultTabPinById,
+    clearUnpinnedResultTabs,
     displayQueryPreview,
     cancelQuery,
     isCancelling,

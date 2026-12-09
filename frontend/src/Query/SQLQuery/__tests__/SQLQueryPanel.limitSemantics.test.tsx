@@ -50,21 +50,40 @@ vi.mock('@/hooks/useAiStatus', () => ({
 vi.mock('../SQLToolbar', () => ({
   SQLToolbar: ({
     onExecute,
+    onExecuteAll,
     onCancel,
     onAsyncExecute,
     onFormat,
     onSave,
+    hasSelection,
+    statementCount,
+    batchProgress,
     isExecuting,
   }: {
     onExecute: () => void;
+    onExecuteAll?: () => void;
     onCancel?: () => void;
     onAsyncExecute: () => void;
     onFormat: () => void;
     onSave: () => void;
+    hasSelection?: boolean;
+    statementCount?: number;
+    batchProgress?: { current: number; total: number } | null;
     isExecuting?: boolean;
   }) => (
     <>
-      <button type="button" onClick={onExecute}>execute</button>
+      <button
+        type="button"
+        data-has-selection={String(Boolean(hasSelection))}
+        data-statement-count={String(statementCount ?? 1)}
+        data-batch-progress={batchProgress ? `${batchProgress.current}/${batchProgress.total}` : ''}
+        onClick={onExecute}
+      >
+        execute
+      </button>
+      {onExecuteAll && (
+        <button type="button" onClick={onExecuteAll}>execute-all</button>
+      )}
       {isExecuting && onCancel && (
         <button type="button" onClick={onCancel}>cancel</button>
       )}
@@ -79,40 +98,88 @@ vi.mock('../SQLEditor', () => ({
     value,
     onChange,
     onExecute,
+    onSelectionChange,
     diagnostic,
+    apiRef,
   }: {
     value: string;
     onChange: (value: string) => void;
     onExecute?: (request?: { sql: string; isPartial: boolean; startLineNumber: number; startColumn: number }) => void;
+    onSelectionChange?: (selection: {
+      hasSelection: boolean;
+      selectedSql: string;
+      startLineNumber: number;
+      startColumn: number;
+      endLineNumber: number;
+      endColumn: number;
+    }) => void;
     diagnostic?: { line: number; column: number; message: string } | null;
-  }) => (
-    <>
-      <div data-testid="sql-value">{value}</div>
-      {diagnostic && (
-        <div data-testid="sql-diagnostic" data-diagnostic-line={String(diagnostic.line)}>
-          {diagnostic.message}
-        </div>
-      )}
-      <button
-        type="button"
-        onClick={() =>
-          onExecute?.({
-            sql: 'SELECT broken_col FROM orders',
-            isPartial: true,
-            startLineNumber: 2,
-            startColumn: 1,
-          })
-        }
-      >
-        execute-partial
-      </button>
-      <textarea
-        aria-label="sql-editor"
-        value={value}
-        onChange={(event) => onChange(event.target.value)}
-      />
-    </>
-  ),
+    apiRef?: React.MutableRefObject<{ insertText: (t: string) => void; focus: () => void; getSelectionRequest: () => null } | null>;
+  }) => {
+    React.useImperativeHandle(apiRef, () => ({
+      insertText: () => undefined,
+      focus: () => undefined,
+      getSelectionRequest: () => null,
+    }));
+    return (
+      <>
+        <div data-testid="sql-value">{value}</div>
+        {diagnostic && (
+          <div data-testid="sql-diagnostic" data-diagnostic-line={String(diagnostic.line)}>
+            {diagnostic.message}
+          </div>
+        )}
+        <button
+          type="button"
+          onClick={() =>
+            onExecute?.({
+              sql: 'SELECT broken_col FROM orders',
+              isPartial: true,
+              startLineNumber: 2,
+              startColumn: 1,
+            })
+          }
+        >
+          execute-partial
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onSelectionChange?.({
+              hasSelection: true,
+              selectedSql: 'SELECT * FROM t2',
+              startLineNumber: 2,
+              startColumn: 1,
+              endLineNumber: 2,
+              endColumn: 17,
+            })
+          }
+        >
+          select-second-stmt
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onSelectionChange?.({
+              hasSelection: false,
+              selectedSql: '',
+              startLineNumber: 1,
+              startColumn: 1,
+              endLineNumber: 1,
+              endColumn: 1,
+            })
+          }
+        >
+          clear-selection
+        </button>
+        <textarea
+          aria-label="sql-editor"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </>
+    );
+  },
 }));
 vi.mock('../ai/AiChatDrawer', () => ({
   AiChatDrawer: () => null,
@@ -321,19 +388,23 @@ describe('SQLQueryPanel page limit semantics', () => {
     });
   });
 
-  it('keeps selected-table LIMIT visible and sends the unbounded baseSql', async () => {
+  it('does not overwrite existing editor SQL when selectedTables changes', () => {
     const onExecute = createExecuteMock();
-    renderPanel({
+    const view = renderPanel({
+      initialSQL: 'SELECT 123 AS existing_draft',
       selectedTables: [{ name: 'orders', source: 'duckdb' } as never],
       onExecute,
     });
 
-    await waitFor(() => expect(screen.getByTestId('sql-value')).toHaveTextContent('orders'));
-    expect(screen.getByTestId('sql-value')).toHaveTextContent('LIMIT 10000');
+    expect(screen.getByTestId('sql-value')).toHaveTextContent('SELECT 123 AS existing_draft');
+    expect(screen.getByTestId('sql-value')).not.toHaveTextContent('SELECT * FROM orders');
 
-    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
-    await waitFor(() => expect(onExecute).toHaveBeenCalled());
-    expect(onExecute.mock.calls[0][2]).toEqual({ baseSql: 'SELECT * FROM orders' });
+    view.rerenderPanel({
+      initialSQL: 'SELECT 123 AS existing_draft',
+      selectedTables: [{ name: 'invoices', source: 'duckdb' } as never],
+      onExecute,
+    });
+    expect(screen.getByTestId('sql-value')).toHaveTextContent('SELECT 123 AS existing_draft');
   });
 
   it('treats an edited system LIMIT as a user LIMIT', async () => {
@@ -383,9 +454,10 @@ describe('SQLQueryPanel page limit semantics', () => {
 
   it('uses limit-free SQL for async execution and bookmarks', async () => {
     renderPanel({
-      selectedTables: [{ name: 'orders', source: 'duckdb' } as never],
+      initialSQL: 'SELECT * FROM orders',
       onExecute: createExecuteMock(),
     });
+    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
     await waitFor(() => expect(screen.getByTestId('sql-value')).toHaveTextContent('LIMIT 10000'));
 
     fireEvent.click(screen.getByRole('button', { name: 'async' }));
@@ -399,9 +471,10 @@ describe('SQLQueryPanel page limit semantics', () => {
 
   it('keeps the system LIMIT out of business SQL after formatting', async () => {
     renderPanel({
-      selectedTables: [{ name: 'orders', source: 'duckdb' } as never],
+      initialSQL: 'SELECT * FROM orders',
       onExecute: createExecuteMock(),
     });
+    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
     await waitFor(() => expect(screen.getByTestId('sql-value')).toHaveTextContent('LIMIT 10000'));
 
     fireEvent.click(screen.getByRole('button', { name: 'format' }));
@@ -409,6 +482,139 @@ describe('SQLQueryPanel page limit semantics', () => {
 
     expect(screen.getByTestId('async-sql')).not.toHaveTextContent('LIMIT');
     expect(screen.getByTestId('async-sql')).toHaveTextContent('orders');
+  });
+
+  it('executes only highlighted selection when in selection state while toolbar reflects partial run', async () => {
+    const onExecute = createExecuteMock();
+    renderPanel({
+      initialSQL: 'SELECT * FROM t1;\nSELECT * FROM t2;',
+      onExecute,
+    });
+
+    const executeBtn = screen.getByRole('button', { name: 'execute' });
+    expect(executeBtn).toHaveAttribute('data-has-selection', 'false');
+    expect(executeBtn).toHaveAttribute('data-statement-count', '2');
+
+    fireEvent.click(screen.getByRole('button', { name: 'select-second-stmt' }));
+    expect(executeBtn).toHaveAttribute('data-has-selection', 'true');
+
+    fireEvent.click(executeBtn);
+    await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(1));
+    expect(onExecute.mock.calls[0][0]).toBe('SELECT * FROM t2 LIMIT 10000');
+    expect(onExecute.mock.calls[0][2]).toEqual({ baseSql: 'SELECT * FROM t2' });
+    expect(screen.getByTestId('sql-value')).toHaveTextContent('SELECT * FROM t1;');
+  });
+
+  it('executes multiple semicolon-separated statements serially in strict order with batch metadata', async () => {
+    const order: string[] = [];
+    const resolvers: Array<() => void> = [];
+    const onExecute = vi.fn(async (...args: ExecuteArgs): Promise<void> => {
+      const [sql] = args;
+      order.push(`start:${sql}`);
+      await new Promise<void>((resolve) => {
+        resolvers.push(() => {
+          order.push(`end:${sql}`);
+          resolve();
+        });
+      });
+    });
+
+    renderPanel({
+      initialSQL: 'SELECT 1;\nSELECT 2;\nSELECT 3;',
+      onExecute,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
+    await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(1));
+    expect(onExecute.mock.calls[0][2]).toMatchObject({
+      baseSql: 'SELECT 1',
+      propagateError: true,
+      batch: { statementIndex: 1, statementTotal: 3 },
+    });
+
+    // Finish statement 1 -> starts statement 2
+    resolvers[0]();
+    await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(2));
+    expect(onExecute.mock.calls[1][2]).toMatchObject({
+      baseSql: 'SELECT 2',
+      propagateError: true,
+      batch: { statementIndex: 2, statementTotal: 3 },
+    });
+
+    // Finish statement 2 -> starts statement 3
+    resolvers[1]();
+    await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(3));
+    expect(onExecute.mock.calls[2][2]).toMatchObject({
+      baseSql: 'SELECT 3',
+      propagateError: true,
+      batch: { statementIndex: 3, statementTotal: 3 },
+    });
+    expect(onExecute.mock.calls[0][2]?.batch?.batchId).toBe(
+      onExecute.mock.calls[2][2]?.batch?.batchId
+    );
+
+    resolvers[2]();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'execute' })).toHaveAttribute('data-batch-progress', '');
+    });
+
+    expect(order).toEqual([
+      'start:SELECT 1 LIMIT 10000',
+      'end:SELECT 1 LIMIT 10000',
+      'start:SELECT 2 LIMIT 10000',
+      'end:SELECT 2 LIMIT 10000',
+      'start:SELECT 3 LIMIT 10000',
+      'end:SELECT 3 LIMIT 10000',
+    ]);
+  });
+
+  it('stops serial execution immediately on statement error with shifted diagnostic or cancellation', async () => {
+    const error = Object.assign(new Error('bad column in stmt 2'), {
+      details: { sql_location: { line: 1, column: 8, end_column: 11 } },
+    });
+    const onExecute = vi
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(error);
+
+    renderPanel({
+      initialSQL: 'SELECT 1;\nSELECT broken FROM orders;\nSELECT 3;',
+      onExecute,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
+    await waitFor(() => expect(onExecute).toHaveBeenCalledTimes(2));
+
+    const diag = await screen.findByTestId('sql-diagnostic');
+    expect(diag).toHaveTextContent('bad column in stmt 2');
+    expect(diag).toHaveAttribute('data-diagnostic-line', '2');
+    // Third statement was not executed after statement 2 failed
+    expect(onExecute).toHaveBeenCalledTimes(2);
+  });
+
+  it('halts remaining serial statements when user clicks cancel', async () => {
+    let finishFirst: (() => void) | undefined;
+    const onExecute = vi.fn(
+      () => new Promise<void>((resolve) => { finishFirst = resolve; })
+    );
+    const onCancel = vi.fn();
+
+    renderPanel({
+      initialSQL: 'SELECT 1;\nSELECT 2;',
+      onExecute,
+      onCancel,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'execute' }));
+    const cancelBtn = await screen.findByRole('button', { name: 'cancel' });
+    fireEvent.click(cancelBtn);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    finishFirst?.();
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'cancel' })).not.toBeInTheDocument();
+    });
+    expect(onExecute).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -32,7 +32,7 @@ export function QueryResultSettings() {
         title={<> {t('settings.queryResult.title', '查询结果')} </>}
         description={<> {t(
                 'settings.queryResult.description',
-                '类似 DataGrip：开启后每次成功的 SQL 执行会保留独立结果 Tab，便于对比历史结果。'
+                '默认开启：每次执行 SQL 会生成一条运行记录（含结果、日志与概览），方便串行执行与历史对比。'
               )} </>}
         actions={<div className="flex shrink-0 items-center gap-2">
             <Label
@@ -57,7 +57,7 @@ export function QueryResultSettings() {
         <p className="text-sm text-muted-foreground leading-relaxed">
           {t(
             'settings.queryResult.retainHint',
-            '开启后最多保留 {{max}} 个结果 Tab（结果_1、结果_2…）；关闭时仅显示一个结果区，标题为表名。',
+            '开启后最多保留 {{max}} 条运行记录；关闭时仅显示单一结果区，标题为表名。',
             { max: MAX_RESULT_TABS }
           )}
         </p>

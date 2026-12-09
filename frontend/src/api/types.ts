@@ -278,6 +278,45 @@ export interface TableDetail {
   sample_data?: Record<string, unknown>[];
 }
 
+export interface TableOverviewColumn {
+  name: string;
+  type: string;
+  nullable?: boolean | null;
+  key?: string | null;
+  default?: string | null;
+  comment?: string | null;
+}
+
+export interface TablePartitionInfo {
+  name: string;
+  expression?: string | null;
+  row_count?: number | null;
+  data_size_bytes?: number | null;
+}
+
+export interface TableOverview {
+  table_name: string;
+  schema?: string | null;
+  database?: string | null;
+  source_type: string;
+  table_type: string;
+  table_comment?: string | null;
+  column_count: number;
+  columns: TableOverviewColumn[];
+  row_count?: number | null;
+  row_count_estimated?: boolean;
+  storage_size_bytes?: number | null;
+  data_size_bytes?: number | null;
+  index_size_bytes?: number | null;
+  row_group_count?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  engine?: string | null;
+  ddl: string;
+  partitions: TablePartitionInfo[];
+  partition_note?: string | null;
+}
+
 // ==================== SQL Favorites Types ====================
 
 export interface SqlFavorite {

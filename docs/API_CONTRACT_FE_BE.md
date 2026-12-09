@@ -110,6 +110,7 @@
 | POST | `/api/save_query_to_duckdb` | 对象 | 保存结果表元数据（依请求）；`apply_row_limit`（默认 `false`，兼容 `applyRowLimit`）为保存对话框的最终选择：`false`＝移除查询页面最外层 `LIMIT` 后全量保存（子查询 `LIMIT` 保留），`true`＝保留页面最外层 `LIMIT`，页面无最外层 `LIMIT` 时补默认 `max_query_rows` | `saveQueryToDuckDB` |
 | GET | `/api/duckdb/tables` | **列表** | `items[]`: `table_name`, `row_count`, `column_count`, `created_at`（应用时区 ISO，仅展示，可为 null）。顺序 = `system_table_registry.sort_seq` 倒序（稳定创建序登记表，新建/替换置顶，跨重启稳定；与 AI 目录同口径） | `getDuckDBTables` |
 | GET | `/api/duckdb/tables/{name}` | 对象 | 默认表详情 / `table` 包装；`columns_only=true`（同 `/tables/detail/{name}`）仅返回 `{table_name, columns: [{name, type}], column_count}`，只读结构、不统计行数或采样 | `getDuckDBTableDetail` / `getDuckDBTableStructure` |
+| GET | `/api/duckdb/tables/{name}/overview` | 对象 | 零全表扫描目录概览：`{table_name, schema, database, source_type, table_type, table_comment, column_count, columns[], row_count, row_count_estimated, storage_size_bytes, data_size_bytes, index_size_bytes, row_group_count, created_at, updated_at, engine, ddl, partitions[], partition_note}`，由 `duckdb_tables()` / `duckdb_views()` / `duckdb_columns()` 与 `pragma_storage_info` / `PRAGMA database_size` 装配，不执行 `COUNT(*)` / `SELECT *` / `SUMMARIZE` | `getDuckDBTableOverview` |
 | DELETE | `/api/duckdb/tables/{name}` | 对象 | `deleted_table` | `deleteDuckDBTable` |
 | POST | `/api/duckdb/table/{name}/refresh` | 对象 | `table`, `refreshed` | `refreshDuckDBTableMetadata` |
 | GET | `/api/duckdb/pool/status` | 对象 | `pool_status`, `timestamp` | `getConnectionPoolStatus` |
@@ -123,6 +124,7 @@
 | GET | `/api/datasources/databases/{id}/schemas/{schema}/tables` | **列表** | PostgreSQL／Oracle／Doris；Oracle 和 Doris 返回表和视图名称与类型，无行数统计 | `listSchemaTablesForConnection` |
 | GET | `/api/datasources/databases/{id}/tables` | 对象 | `tables[]`（非 `items`） | `listConnectionTablesFlat`（**前端已用**） |
 | GET | `/api/datasources/databases/{id}/tables/detail` | 对象 | 默认 `table_name`, `columns`, `indexes?`, `table_comment?`；`columns_only=true` 仅返回 `{table_name, columns: [{name, type, ...}], column_count}`，不采样、不统计行数、不读取索引；PG 保留类型长度/精度。`table_name` / 可选 `schema` 按原接口传入 | `getExternalTableDetail` / `getExternalTableStructure`；`ContextMenu` / `useTableColumns` |
+| GET | `/api/datasources/databases/{id}/tables/overview` | 对象 | 统一零全表扫描 `TableOverview`（支持 MySQL / PostgreSQL / Doris / Oracle / SQLite / 外部 DuckDB 文件）；传 `table_name` 与可选 `schema`，返回列定义、分区列表、占用空间、行数估计与建表 DDL | `getExternalTableOverview` |
 
 Oracle 连接类型为 `oracle`，沿用连接测试、保存、更新和刷新端点。`params` 使用 `host, port?, service_name, user, password`，默认端口 1521，Schema 由目录单独选择。连接测试和元数据执行要求当前后端已安装签名社区扩展 `oracle_scanner`。表详情返回挂载后的 DuckDB 列类型，平铺列表使用默认 Schema。联邦 SQL 沿用既有 `attach_databases`，Oracle 挂载固定只读，需使用 Oracle 只读用户。查询工作台通过普通表引用读取 Oracle，不接受 Oracle 原生执行函数或动态 SQL 表函数。扩展列表用 `source=community` 区分安装来源。
 

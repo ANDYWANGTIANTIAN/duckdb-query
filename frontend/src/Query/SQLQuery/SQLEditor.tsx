@@ -3,10 +3,12 @@
  * 基于本地离线打包的 Monaco Editor 实现 DuckDB 2.0 语法高亮、错误波浪线诊断与 VS Code 交互。
  */
 
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Play } from 'lucide-react';
 import type * as Monaco from 'monaco-editor/editor/editor.api';
 
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { applyMonacoDiagnostic, type SQLErrorDiagnostic } from './monacoDiagnostics';
 import {
@@ -17,16 +19,39 @@ import {
 import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
 import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
 import { getMonaco } from './monacoSetup';
-import { extractSqlToExecute, type SQLExecuteRequest } from './sqlStatementAtCursor';
+import {
+  extractSelectionSql,
+  extractSqlToExecute,
+  type SQLExecuteRequest,
+} from './sqlStatementAtCursor';
 import { getSqlEditorIsDarkMode, useSqlEditorDarkMode } from './useSqlEditorDarkMode';
 
 export type { SQLErrorDiagnostic, SQLExecuteRequest, MonacoCompletionColumnMeta };
+
+export interface SQLEditorSelectionState {
+  hasSelection: boolean;
+  selectedSql: string;
+  startLineNumber: number;
+  startColumn: number;
+  endLineNumber: number;
+  endColumn: number;
+}
+
+const EMPTY_SELECTION_STATE: SQLEditorSelectionState = {
+  hasSelection: false,
+  selectedSql: '',
+  startLineNumber: 1,
+  startColumn: 1,
+  endLineNumber: 1,
+  endColumn: 1,
+};
 
 /** Imperative API for callers outside the editor (command palette, explorer). */
 export interface SQLEditorApi {
   /** Replace the selection (or insert at the caret) and focus the editor. */
   insertText: (text: string) => void;
   focus: () => void;
+  getSelectionRequest: () => SQLExecuteRequest | null;
 }
 
 export interface SQLEditorProps {
@@ -36,6 +61,8 @@ export interface SQLEditorProps {
   onChange?: (value: string) => void;
   /** 执行回调 (Ctrl+Enter / Cmd+Enter / F8，支持提取选中/光标所在语句) */
   onExecute?: (request?: SQLExecuteRequest) => void;
+  /** 选区变化回调（供工具栏切换「部分运行」状态） */
+  onSelectionChange?: (selection: SQLEditorSelectionState) => void;
   /** 格式化回调（Shift+Alt+F 无选区时优先协同外部状态格式化） */
   onFormat?: () => void;
   /** 是否只读 */
@@ -130,6 +157,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   value,
   onChange,
   onExecute,
+  onSelectionChange,
   onFormat,
   readOnly = false,
   placeholder = '',
@@ -154,11 +182,23 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   const modelRef = useRef<Monaco.editor.ITextModel | null>(null);
   const monacoRef = useRef<ReturnType<typeof getMonaco> | null>(null);
   const isApplyingExternalValueRef = useRef(false);
+  const lastSelectionKeyRef = useRef('');
+  const syncSelectionRef = useRef<() => void>(() => {});
+  const [floatingRun, setFloatingRun] = useState<{
+    request: SQLExecuteRequest;
+    top: number;
+    left: number;
+  } | null>(null);
 
   const onExecuteRef = useRef(onExecute);
   useEffect(() => {
     onExecuteRef.current = onExecute;
   }, [onExecute]);
+
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  useEffect(() => {
+    onSelectionChangeRef.current = onSelectionChange;
+  }, [onSelectionChange]);
 
   const onFormatRef = useRef(onFormat);
   useEffect(() => {
@@ -210,6 +250,56 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     modelRef.current = model;
     editorRef.current = editor;
 
+    const getSelectionRequest = (): SQLExecuteRequest | null =>
+      extractSelectionSql({
+        fullText: model.getValue(),
+        selection: editor.getSelection?.(),
+        getValueInRange:
+          typeof model.getValueInRange === 'function'
+            ? (range) => model.getValueInRange(range as Monaco.IRange)
+            : undefined,
+      });
+
+    const syncSelectionState = () => {
+      const selection = editor.getSelection?.();
+      const request = getSelectionRequest();
+      const nextState: SQLEditorSelectionState =
+        request && selection
+          ? {
+              hasSelection: true,
+              selectedSql: request.sql,
+              startLineNumber: request.startLineNumber,
+              startColumn: request.startColumn,
+              endLineNumber: selection.endLineNumber,
+              endColumn: selection.endColumn,
+            }
+          : EMPTY_SELECTION_STATE;
+
+      const key = `${nextState.hasSelection}|${nextState.startLineNumber}|${nextState.startColumn}|${nextState.endLineNumber}|${nextState.endColumn}|${nextState.selectedSql}`;
+      if (key !== lastSelectionKeyRef.current) {
+        lastSelectionKeyRef.current = key;
+        onSelectionChangeRef.current?.(nextState);
+      }
+
+      if (request && selection && !readOnlyRef.current && onExecuteRef.current) {
+        const visiblePos = editor.getScrolledVisiblePosition?.({
+          lineNumber: selection.startLineNumber,
+          column: selection.startColumn,
+        });
+        if (visiblePos && host.clientHeight > 0 && visiblePos.top >= -4 && visiblePos.top <= host.clientHeight - 24) {
+          const top = visiblePos.top < 32 ? visiblePos.top + 24 : visiblePos.top - 28;
+          const maxLeft = Math.max(48, host.clientWidth - 110);
+          const left = Math.max(48, Math.min(visiblePos.left, maxLeft));
+          setFloatingRun({ request, top, left });
+        } else {
+          setFloatingRun(null);
+        }
+      } else {
+        setFloatingRun(null);
+      }
+    };
+    syncSelectionRef.current = syncSelectionState;
+
     const runExecute = () => {
       const request = extractSqlToExecute({
         fullText: model.getValue(),
@@ -233,6 +323,43 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyCode.F8, runExecute);
+
+    const actionDisposables: Array<Monaco.IDisposable | undefined> = [
+      editor.addAction?.({
+        id: 'duckquery.runSelection',
+        label: t('query.sql.runSelection', '部分运行'),
+        precondition: 'editorHasSelection',
+        contextMenuGroupId: 'navigation',
+        contextMenuOrder: 0,
+        run: () => {
+          const req = getSelectionRequest();
+          if (req) {
+            onExecuteRef.current?.(req);
+          }
+        },
+      }),
+      editor.addAction?.({
+        id: 'duckquery.runCurrentStatement',
+        label: t('query.sql.runCurrentStatement', '运行当前语句'),
+        contextMenuGroupId: 'navigation',
+        contextMenuOrder: 1,
+        run: runExecute,
+      }),
+      editor.addAction?.({
+        id: 'duckquery.runAll',
+        label: t('query.sql.runAll', '运行全部语句'),
+        contextMenuGroupId: 'navigation',
+        contextMenuOrder: 2,
+        run: () => {
+          onExecuteRef.current?.({
+            sql: model.getValue(),
+            isPartial: false,
+            startLineNumber: 1,
+            startColumn: 1,
+          });
+        },
+      }),
+    ];
 
     const runFormat = () => {
       if (readOnlyRef.current) return;
@@ -259,6 +386,14 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
         return;
       }
       onChangeRef.current?.(model.getValue());
+      syncSelectionState();
+    });
+
+    const selectionDisposable = editor.onDidChangeCursorSelection?.(() => {
+      syncSelectionState();
+    });
+    const scrollDisposable = editor.onDidScrollChange?.(() => {
+      syncSelectionState();
     });
 
     let sizeDisposable: Monaco.IDisposable | null = null;
@@ -292,6 +427,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
           activeEditor.focus();
         },
         focus: () => editorRef.current?.focus(),
+        getSelectionRequest,
       };
     }
 
@@ -301,6 +437,9 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
 
     return () => {
       clearModelCompletionContext(model);
+      actionDisposables.forEach((d) => d?.dispose?.());
+      selectionDisposable?.dispose?.();
+      scrollDisposable?.dispose?.();
       sizeDisposable?.dispose();
       changeDisposable.dispose();
       if (apiRef) {
@@ -347,6 +486,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     } finally {
       isApplyingExternalValueRef.current = false;
     }
+    syncSelectionRef.current();
   }, [value]);
 
   // 映射后端 Parser/Binder 错误坐标到 Monaco 红色波浪线
@@ -375,7 +515,28 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       folding: fill,
       lineDecorationsWidth: fill ? 10 : 6,
     });
+    syncSelectionRef.current();
   }, [readOnly, fill]);
+
+  const floatingRunButton = floatingRun && !readOnly && onExecute ? (
+    <div
+      className="pointer-events-auto absolute z-20"
+      // 动态位置例外：根据当前选区起点实时定位悬浮运行按钮
+      style={{ top: `${floatingRun.top}px`, left: `${floatingRun.left}px` }}
+    >
+      <Button
+        type="button"
+        variant="run"
+        size="sm"
+        className="h-6 gap-1 px-2 text-xs shadow-sm"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => onExecuteRef.current?.(floatingRun.request)}
+      >
+        <Play className="h-3 w-3" />
+        <span>{t('query.sql.runSelection', '部分运行')}</span>
+      </Button>
+    </div>
+  ) : null;
 
   const placeholderOverlay = !value ? (
     <span
@@ -393,6 +554,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     return (
       <div className={cn('relative h-full min-h-0 overflow-hidden bg-background', className)}>
         <div ref={containerRef} className="h-full w-full" />
+        {floatingRunButton}
         {placeholderOverlay}
       </div>
     );
@@ -422,6 +584,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
           maxHeight,
         }}
       />
+      {floatingRunButton}
       {placeholderOverlay}
     </div>
   );

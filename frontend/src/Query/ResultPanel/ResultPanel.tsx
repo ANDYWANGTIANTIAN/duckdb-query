@@ -44,17 +44,22 @@ import type { DataGridColumnInfo } from './types';
 import { ResultToolbar } from './ResultToolbar';
 import { AsyncTaskDialog } from '@/Query/AsyncTasks/AsyncTaskDialog';
 import { useDataGridColumns } from './hooks/useDataGridColumns';
-import type { TableSource } from '@/types/queryWorkspace';
-import { ResultTabsBar } from './ResultTabsBar';
+import type { DuckdbColumnType, TableSource } from '@/types/queryWorkspace';
 import { ResultTabGridPane } from './ResultTabGridPane';
 import type { ResultTabEntry } from './resultTabUtils';
-import type { DuckdbColumnType } from '@/types/queryWorkspace';
 import { ChartView } from '@/Query/Charts/ChartView';
 import { useKeyboardShortcuts } from '@/Settings/shortcuts/useKeyboardShortcuts';
 import { EmptyState } from '@/components/EmptyState';
 import { Skeleton } from '@/components/ui/skeleton';
+import { cn } from '@/lib/utils';
 import { MetricCards } from './MetricCards';
 import { PushdownStatus } from '@/Query/components/PushdownStatus';
+import {
+  ExecutionRecordsList,
+  type ActiveExecutionRecord,
+} from './ExecutionRecordsList';
+import { ExecutionLogView } from './ExecutionLogView';
+import { ExecutionOverviewView } from './ExecutionOverviewView';
 
 export interface ResultPanelProps {
   pushdown?: PushdownInfo | null;
@@ -85,16 +90,18 @@ export interface ResultPanelProps {
   source?: TableSource;
   autoOpenImportDialog?: boolean;
   onAutoOpenImportDialogConsumed?: () => void;
-  /** 保留多结果 Tab 时 */
+  /** 保留多结果 Tab / 运行记录列表模式 */
   retainQueryResults?: boolean;
   resultTabs?: ResultTabEntry[];
   activeResultTabId?: string | null;
+  activeExecution?: ActiveExecutionRecord | null;
   onSelectResultTab?: (id: string) => void;
   onCloseResultTab?: (id: string) => void;
   onCloseOtherResultTabs?: (id: string) => void;
   onCloseResultTabsToLeft?: (id: string) => void;
   onCloseResultTabsToRight?: (id: string) => void;
   onTogglePinResultTab?: (id: string) => void;
+  onClearUnpinnedResultTabs?: () => void;
   /** 未开启保留时的单槽标题 */
   singleResultSlotLabel?: string;
   /** 图表下钻:收到明细 SQL,由调用方负责填入编辑器(不自动执行) */
@@ -134,12 +141,14 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   retainQueryResults = false,
   resultTabs = [],
   activeResultTabId = null,
+  activeExecution = null,
   onSelectResultTab,
   onCloseResultTab,
   onCloseOtherResultTabs,
-  onCloseResultTabsToLeft,
-  onCloseResultTabsToRight,
+  onCloseResultTabsToLeft: _onCloseResultTabsToLeft,
+  onCloseResultTabsToRight: _onCloseResultTabsToRight,
   onTogglePinResultTab,
+  onClearUnpinnedResultTabs,
   singleResultSlotLabel,
   onDrilldown,
 }) => {
@@ -160,6 +169,8 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   const gridApisRef = useRef<Map<string, DataGridApi>>(new Map());
 
   const [resultView, setResultView] = useState<'table' | 'chart' | 'metrics'>('table');
+  const [recordsCollapsed, setRecordsCollapsed] = useState(false);
+  const [activeDetailTab, setActiveDetailTab] = useState<'result' | 'log' | 'overview'>('result');
 
   const activeTab = React.useMemo(
     () => resultTabs.find((tab) => tab.id === activeResultTabId) ?? null,
@@ -185,6 +196,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   }, [activeResultTabId]);
 
   const useMultiTabGrids = retainQueryResults && resultTabs.length > 0;
+  const useListLayout = retainQueryResults && (resultTabs.length > 0 || Boolean(activeExecution));
 
   const effectiveSource = useMultiTabGrids ? activeTab?.query.source : source;
   const effectiveSQL = useMultiTabGrids ? activeTab?.query.sql : currentSQL;
@@ -242,6 +254,14 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   React.useEffect(() => {
     if (viewRequest) setResultView(viewRequest.view);
   }, [viewRequest]);
+
+  const activeError = useMultiTabGrids ? (activeTab?.result.error ?? null) : error;
+  React.useEffect(() => {
+    setActiveDetailTab('result');
+  }, [activeResultTabId]);
+  React.useEffect(() => {
+    setAiFix(null);
+  }, [activeResultTabId, effectiveSQL, effectiveSource?.type, activeError]);
   const showMetrics = chartRows.length === 1 && chartColumns.length > 0
     && chartColumns.every((column) => !/JSON|VARIANT|STRUCT|MAP|UNION|\[/.test(column.type.toUpperCase()));
   const chartPreviewLimit = useMultiTabGrids
@@ -519,31 +539,20 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
     onImportToDuckDB: handleImportClick,
   };
 
-  // 顶部合并栏左侧：多 Tab → 标签页（可横向滚动）；单结果 → 表名
+  // 单结果槽左侧标题（运行记录模式由右侧内容栏统一承载子标签）
   const headerLeft =
-    retainQueryResults && resultTabs.length > 0 && onSelectResultTab && onCloseResultTab ? (
-      <ResultTabsBar
-        tabs={resultTabs}
-        activeTabId={activeResultTabId}
-        onSelectTab={onSelectResultTab}
-        onCloseTab={onCloseResultTab}
-        onCloseOthers={onCloseOtherResultTabs ?? onCloseResultTab}
-        onCloseToLeft={onCloseResultTabsToLeft ?? onCloseResultTab}
-        onCloseToRight={onCloseResultTabsToRight ?? onCloseResultTab}
-        onTogglePin={onTogglePinResultTab}
-      />
-    ) : !retainQueryResults && singleResultSlotLabel ? (
+    !retainQueryResults && singleResultSlotLabel ? (
       <span className="truncate px-3 text-xs font-medium text-foreground">
         {singleResultSlotLabel}
       </span>
     ) : null;
 
-  // 顶部合并栏：左 Tab/表名（滚动）┃ 右 工具栏按钮。竖线在按钮组左侧，多 Tab 增减时位置不动
+  // 顶部合并栏：左 表名（滚动）┃ 右 工具栏按钮。竖线在按钮组左侧
   const renderHeaderBar = (toolbar: React.ReactNode) => {
     if (!headerLeft && !toolbar) return null;
     return (
       <>
-        <div className="flex items-stretch border-b border-border bg-muted/30 min-h-[40px]">
+        <div className="flex items-stretch border-b border-border bg-muted/30 min-h-10">
           <div className="flex min-w-0 flex-1 items-center overflow-x-auto">{headerLeft}
           </div>
           {toolbar && (
@@ -553,8 +562,8 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
             </div>
           )}
         </div>
-        {/* 自愈横幅挂在头部栏下方:与结果视图分支无关,多 Tab 模式失败(无错误视图)也可见 */}
-        <PushdownStatus report={useMultiTabGrids ? activeTab?.result.pushdown : pushdown} />
+        {/* 自愈横幅挂在头部栏下方:与结果视图分支无关,多记录模式失败也可见 */}
+        <PushdownStatus report={pushdown} />
         {selfHealErrorMessage && onSelfHealRerun && effectiveSource?.type !== 'quack' && (
           <EngineCompatSelfHealBanner
             errorMessage={selfHealErrorMessage}
@@ -566,39 +575,208 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
     );
   };
 
-  if (useMultiTabGrids) {
+  const renderLoadingSkeleton = () => (
+    <div
+      className="flex flex-1 flex-col overflow-hidden bg-background"
+      role="status"
+      aria-label={t('query.result.loading', '加载中...')}
+    >
+      {/* 表头骨架 */}
+      <div className="flex gap-px border-b border-border bg-muted/40 px-3 py-2.5">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <Skeleton key={i} className="h-3.5 flex-1" />
+        ))}
+      </div>
+      {/* 行骨架 */}
+      <div className="flex-1 space-y-2.5 p-3">
+        {Array.from({ length: 14 }).map((_, r) => (
+          <div key={r} className="flex gap-4">
+            {Array.from({ length: 6 }).map((_, c) => (
+              <Skeleton key={c} className="h-4 flex-1" />
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+
+  const renderErrorPanel = (targetError: Error) => {
+    const suggestion = parseDuckDbErrorSuggestion(targetError.message);
+    const runAiFix = async () => {
+      setAiFixing(true);
+      try {
+        const r = await runAgent<RepairResult>({
+          mode: 'repair_sql',
+          input: { sql: effectiveSQL || '', error: targetError.message },
+          context: {
+            // SQL 里引用的表(联邦表用限定名)+ 外部库，让 agent 看到真实列名
+            tables: parseSQLTableReferences(effectiveSQL || '').map((ref) => ref.fullName),
+            attach_databases: (effectiveAttachDatabases || []).map((d) => ({
+              alias: d.alias,
+              connection_id: d.connectionId,
+            })),
+            locale: i18n.language?.startsWith('zh') ? 'zh' : 'en',
+          },
+        });
+        setAiFix(r.result);
+      } catch (e) {
+        showErrorToast(t, e as Error, t('query.result.aiFixFailed', 'AI 修复失败'));
+      } finally {
+        setAiFixing(false);
+      }
+    };
+    return (
+      <div className="flex h-full items-center justify-center bg-background">
+        <div className="flex max-w-lg flex-col items-center gap-3 px-4 text-center text-destructive">
+          <AlertCircle className="h-10 w-10" />
+          <span className="font-medium">{t('query.result.error', '查询失败')}</span>
+          <span className="text-sm text-muted-foreground">{cleanErrorMessage(targetError.message)}</span>
+          {suggestion && (
+            <span className="text-sm text-warning">
+              {t('query.result.didYouMean', '你是不是想找：{{names}}？', {
+                names: suggestion.candidates.map((c) => `"${c}"`).join(', '),
+              })}
+            </span>
+          )}
+          {aiEnabled && effectiveSQL && effectiveSource?.type !== 'quack' && (
+            <Button variant="outline" size="sm" disabled={aiFixing} onClick={runAiFix}>
+              {aiFixing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              <span className="ml-1">{t('query.result.aiExplainFix', 'AI 解释并修复')}</span>
+            </Button>
+          )}
+          {aiFix && effectiveSource?.type !== 'quack' && (
+            <div className="mt-1 w-full rounded-lg border p-3 text-left text-foreground">
+              <p className="mb-2 whitespace-pre-wrap text-sm text-muted-foreground">
+                {aiFix.explanation}
+              </p>
+              {aiFix.fixed_sql && aiFix.safe && (
+                <SQLHighlight sql={aiFix.fixed_sql} minHeight="48px" maxHeight="200px" />
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  if (useListLayout) {
     // 保存到 DuckDB 用基础 SQL(无系统预览 LIMIT):生成式面板(JOIN/SET/Pivot)的 query.sql
     // 烤入了预览 LIMIT,"全量"落表会只存预览行数;与服务端导出同一口径(复审 P1)
     const activeSaveSql = saveSql;
     const activeSource = saveSource;
+    const detailTabs: Array<{ key: 'result' | 'log' | 'overview'; label: string }> = [
+      { key: 'result', label: t('query.result.records.tabResult', '结果') },
+      { key: 'log', label: t('query.result.records.tabLog', '日志') },
+      { key: 'overview', label: t('query.result.records.tabOverview', '概览') },
+    ];
+    const showGridPanes =
+      activeDetailTab === 'result' &&
+      resultView === 'table' &&
+      Boolean(activeTab) &&
+      !activeTab?.result.error;
 
     return (
-      <div className={`flex flex-col h-full ${isFullscreen ? 'fixed inset-0 z-50 bg-background' : ''} ${className}`}>
-        {renderHeaderBar(
-          showToolbar ? (
-            <ResultToolbar
-              {...toolbarProps}
-              resultView={resultView}
-              onResultViewChange={setResultView}
-            />
-          ) : null
-        )}
-        <div className="relative flex-1 min-h-0">
-          <div className={resultView === 'table' ? 'h-full' : 'hidden'}>
-            {resultTabs.map((tab) => (
-                <ResultTabGridPane
-                  key={tab.id}
-                  tab={tab}
-                  isActive={tab.id === activeResultTabId}
-                  registerGridApi={registerGridApi}
-                  onStatsChange={setDataGridStats}
-                  onColumnVisibilityChange={handleColumnVisibilityChange}
-                  emptyMessage={emptyMessage}
+      <div className={`flex h-full min-h-0 ${isFullscreen ? 'fixed inset-0 z-50 bg-background' : ''} ${className}`}>
+        <ExecutionRecordsList
+          records={resultTabs}
+          activeRecordId={activeResultTabId}
+          activeExecution={activeExecution}
+          collapsed={recordsCollapsed}
+          onToggleCollapse={() => setRecordsCollapsed((prev) => !prev)}
+          onSelectRecord={onSelectResultTab}
+          onCloseRecord={onCloseResultTab}
+          onCloseOtherRecords={onCloseOtherResultTabs}
+          onTogglePinRecord={onTogglePinResultTab}
+          onRefreshRecord={onRefreshTab}
+          onClearUnpinned={onClearUnpinnedResultTabs}
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col min-h-0">
+          <div className="flex min-h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2">
+            <div role="tablist" className="flex h-10 items-stretch gap-1">
+              {detailTabs.map((tab) => {
+                const selected = activeDetailTab === tab.key;
+                return (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => setActiveDetailTab(tab.key)}
+                    className={cn(
+                      'relative flex items-center border-b-2 px-3 text-xs transition-colors focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring',
+                      selected
+                        ? 'border-primary font-medium text-primary'
+                        : 'border-transparent text-muted-foreground hover:text-foreground'
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
+            </div>
+            {showToolbar && activeDetailTab === 'result' && (
+              <div className="flex shrink-0 items-center">
+                <ResultToolbar
+                  {...toolbarProps}
+                  resultView={resultView}
+                  onResultViewChange={setResultView}
+                  disabled={!activeTab || Boolean(activeTab.result.error)}
                 />
-              ))}
+              </div>
+            )}
           </div>
-          {resultView !== 'table' && alternateView}
+
+          <PushdownStatus report={activeTab?.result.pushdown} />
+          {selfHealErrorMessage && onSelfHealRerun && effectiveSource?.type !== 'quack' && (
+            <EngineCompatSelfHealBanner
+              errorMessage={selfHealErrorMessage}
+              onRerun={onSelfHealRerun}
+              className="mx-3 mt-2"
+            />
+          )}
+
+          <div className="relative min-h-0 flex-1">
+            <div className={showGridPanes ? 'h-full' : 'hidden'}>
+              {resultTabs
+                .filter((tab) => !tab.result.error)
+                .map((tab) => (
+                  <ResultTabGridPane
+                    key={tab.id}
+                    tab={tab}
+                    isActive={tab.id === activeResultTabId}
+                    registerGridApi={registerGridApi}
+                    onStatsChange={setDataGridStats}
+                    onColumnVisibilityChange={handleColumnVisibilityChange}
+                    emptyMessage={emptyMessage}
+                  />
+                ))}
+            </div>
+
+            {activeDetailTab === 'result' && (
+              <>
+                {!activeTab && activeExecution ? (
+                  renderLoadingSkeleton()
+                ) : activeTab?.result.error ? (
+                  renderErrorPanel(activeTab.result.error)
+                ) : resultView !== 'table' ? (
+                  alternateView
+                ) : null}
+              </>
+            )}
+            {activeDetailTab === 'log' && (
+              <ExecutionLogView record={activeTab} activeExecution={activeExecution} />
+            )}
+            {activeDetailTab === 'overview' && (
+              <ExecutionOverviewView record={activeTab} activeExecution={activeExecution} />
+            )}
+          </div>
         </div>
+
         {activeSaveSql && (
           <AsyncTaskDialog
             quackServiceId={activeSource?.type === 'quack' ? activeSource.connectionId : undefined}
@@ -625,95 +803,19 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
         {renderHeaderBar(
           showToolbar ? <ResultToolbar {...toolbarProps} stats={emptyStats} disabled /> : null
         )}
-        <div
-          className="flex flex-1 flex-col overflow-hidden bg-background"
-          role="status"
-          aria-label={t('query.result.loading', '加载中...')}
-        >
-          {/* 表头骨架 */}
-          <div className="flex gap-px border-b border-border bg-muted/40 px-3 py-2.5">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-3.5 flex-1" />
-            ))}
-          </div>
-          {/* 行骨架 */}
-          <div className="flex-1 space-y-2.5 p-3">
-            {Array.from({ length: 14 }).map((_, r) => (
-              <div key={r} className="flex gap-4">
-                {Array.from({ length: 6 }).map((_, c) => (
-                  <Skeleton key={c} className="h-4 flex-1" />
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
+        {renderLoadingSkeleton()}
       </div>
     );
   }
 
   if (error) {
-    const suggestion = parseDuckDbErrorSuggestion(error.message);
-    const runAiFix = async () => {
-      setAiFixing(true);
-      try {
-        const r = await runAgent<RepairResult>({
-          mode: 'repair_sql',
-          input: { sql: effectiveSQL || '', error: error.message },
-          context: {
-            // SQL 里引用的表(联邦表用限定名)+ 外部库，让 agent 看到真实列名
-            tables: parseSQLTableReferences(effectiveSQL || '').map((ref) => ref.fullName),
-            attach_databases: (effectiveAttachDatabases || []).map((d) => ({
-              alias: d.alias,
-              connection_id: d.connectionId,
-            })),
-            locale: i18n.language?.startsWith('zh') ? 'zh' : 'en',
-          },
-        });
-        setAiFix(r.result);
-      } catch (e) {
-        showErrorToast(t, e as Error, t('query.result.aiFixFailed', 'AI 修复失败'));
-      } finally {
-        setAiFixing(false);
-      }
-    };
     return (
       <div className={`flex flex-col h-full ${className}`}>
         {renderHeaderBar(
           showToolbar ? <ResultToolbar {...toolbarProps} stats={emptyStats} disabled /> : null
         )}
-        <div className="flex-1 flex items-center justify-center bg-background">
-          <div className="flex flex-col items-center gap-3 text-destructive max-w-lg text-center px-4">
-            <AlertCircle className="h-10 w-10" />
-            <span className="font-medium">{t('query.result.error', '查询失败')}</span>
-            <span className="text-sm text-muted-foreground">{cleanErrorMessage(error.message)}</span>
-            {suggestion && (
-              <span className="text-sm text-warning">
-                {t('query.result.didYouMean', '你是不是想找：{{names}}？', {
-                  names: suggestion.candidates.map((c) => `"${c}"`).join(', '),
-                })}
-              </span>
-            )}
-            {aiEnabled && effectiveSQL && effectiveSource?.type !== 'quack' && (
-              <Button variant="outline" size="sm" disabled={aiFixing} onClick={runAiFix}>
-                {aiFixing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Sparkles className="h-4 w-4" />
-                )}
-                <span className="ml-1">{t('query.result.aiExplainFix', 'AI 解释并修复')}</span>
-              </Button>
-            )}
-            {aiFix && effectiveSource?.type !== 'quack' && (
-              <div className="w-full text-left text-foreground border rounded-lg p-3 mt-1">
-                <p className="text-sm text-muted-foreground mb-2 whitespace-pre-wrap">
-                  {aiFix.explanation}
-                </p>
-                {aiFix.fixed_sql && aiFix.safe && (
-                  <SQLHighlight sql={aiFix.fixed_sql} minHeight="48px" maxHeight="200px" />
-                )}
-              </div>
-            )}
-          </div>
+        <div className="flex-1 min-h-0">
+          {renderErrorPanel(error)}
         </div>
       </div>
     );

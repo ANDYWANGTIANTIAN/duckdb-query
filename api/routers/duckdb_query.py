@@ -72,6 +72,7 @@ from core.database.connection_registry import connection_registry
 from core.database.federated_execution import federated_execution_scope
 from core.services.resource_manager import save_upload_file
 from core.services.table_metadata_service import get_table_metadata
+from core.services.table_overview_service import get_duckdb_catalog_overview
 from core.common.exceptions import (
     BaseAPIException,
     DatabaseConnectionError,
@@ -480,6 +481,42 @@ def get_duckdb_table_detail(table_name: str, columns_only: bool = False):
 def get_duckdb_table(table_name: str, columns_only: bool = False):
     """获取指定表的详细信息（别名端点）"""
     return get_duckdb_table_detail(table_name, columns_only=columns_only)
+
+
+@router.get("/api/duckdb/tables/{table_name}/overview", tags=["DuckDB Query"])
+def get_duckdb_table_overview(table_name: str):
+    """Get zero-scan catalog overview (columns, storage size, DDL) for a DuckDB table or view."""
+    try:
+        created_at: Optional[str] = None
+        try:
+            meta = file_datasource_manager.get_file_datasource(table_name)
+            raw_created = (meta or {}).get("created_at")
+            if isinstance(raw_created, datetime):
+                created_at = format_storage_time_for_response(raw_created)
+            elif raw_created:
+                created_at = str(raw_created)
+        except Exception as meta_exc:  # pylint: disable=broad-exception-caught
+            logger.debug("Unable to read datasource timestamp for %s: %s", table_name, meta_exc)
+
+        with with_duckdb_connection() as con:
+            overview = get_duckdb_catalog_overview(
+                con,
+                table_name,
+                created_at=created_at,
+            )
+            return create_success_response(
+                data=overview,
+                message_code=MessageCode.TABLE_RETRIEVED,
+            )
+    except BaseAPIException:
+        raise
+    except Exception as exc:
+        logger.error("Failed to get table overview for %s: %s", table_name, exc, exc_info=True)
+        return error_json_response(
+            500,
+            MessageCode.OPERATION_FAILED,
+            f"Failed to get table overview: {str(exc)}",
+        )
 
 
 @router.post("/api/duckdb/table/{table_name}/refresh", tags=["DuckDB Query"])
