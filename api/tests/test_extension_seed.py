@@ -19,3 +19,16 @@ def test_seed_extension_tree_copies_missing_and_preserves_user_file(tmp_path: Pa
     destination.write_bytes(b"user-updated")
     assert seed_extension_tree(bundled, runtime) == 0
     assert destination.read_bytes() == b"user-updated"
+
+
+def test_seed_extension_tree_seeds_excel_and_autocomplete(tmp_path: Path):
+    bundled = tmp_path / "bundled"
+    runtime = tmp_path / "runtime"
+    for ext in ("excel", "autocomplete"):
+        src = bundled / "v2.0.0" / "windows_amd64" / f"{ext}.duckdb_extension"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(ext.encode("utf-8"))
+
+    assert seed_extension_tree(bundled, runtime) == 2
+    assert (runtime / "v2.0.0" / "windows_amd64" / "excel.duckdb_extension").read_bytes() == b"excel"
+    assert (runtime / "v2.0.0" / "windows_amd64" / "autocomplete.duckdb_extension").read_bytes() == b"autocomplete"

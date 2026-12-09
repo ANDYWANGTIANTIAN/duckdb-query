@@ -1,4 +1,4 @@
-"""同步查询结果服务端导出（Parquet / CSV）。"""
+"""同步查询结果服务端导出（Parquet / CSV / Excel）。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from core.common.config_manager import config_manager
 from core.common.exceptions import ValidationError as APIValidationError
 from core.common.exceptions import BaseAPIException
 from core.common.sql_capabilities import is_read_only_sql
+from core.data.financial_excel_export import (
+    FinancialExcelWorkbookWriter,
+    XlsxRowLimitError,
+    check_query_xlsx_row_limit,
+)
 from core.database.duckdb_engine import with_duckdb_connection
 from core.database.duckdb_pool import interruptible_connection
 from core.database.federated_attach import (
@@ -52,6 +57,13 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_EXPORT_EXTENSIONS = ("parquet", "csv", "xlsx")
+_EXPORT_MEDIA_TYPES = {
+    "parquet": "application/octet-stream",
+    "csv": "text/csv",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
 
 def _ensure_read_only(sql: str) -> None:
     """Reject writes, multi-statements and session/external side effects."""
@@ -61,19 +73,40 @@ def _ensure_read_only(sql: str) -> None:
         )
 
 
-class QueryResultExportRequest(BaseModel):
+class ExcelSheetExportSpec(BaseModel):
+    """Single worksheet specification for multi-sheet financial Excel export."""
+
+    sheet_name: str = Field(..., min_length=1, max_length=100)
     sql: str = Field(..., min_length=1)
-    format: Literal["parquet", "csv"] = "parquet"
+    attach_databases: Optional[List[AttachDatabase]] = None
+    quack_service_id: Optional[str] = Field(default=None, min_length=1)
+    doris_native: bool = True
+    apply_row_limit: bool = False
+
+
+class QueryResultExportRequest(BaseModel):
+    sql: Optional[str] = Field(default=None, min_length=1)
+    format: Literal["parquet", "csv", "xlsx"] = "parquet"
     attach_databases: Optional[List[AttachDatabase]] = None
     quack_service_id: Optional[str] = Field(default=None, min_length=1)
     doris_native: bool = True
     # 行数范围最终选择:False(默认)=移除页面最外层 LIMIT;True=保留或补默认 LIMIT。
     apply_row_limit: bool = False
+    sheet_name: Optional[str] = Field(default=None, max_length=100)
+    sheets: Optional[List[ExcelSheetExportSpec]] = Field(default=None, max_length=20)
 
 
 @contextmanager
-def _export_execution_context(request, sql_query, query_id, deadline):
+def _export_execution_context(
+    request,
+    sql_query,
+    query_id,
+    deadline,
+    *,
+    export_format: Optional[str] = None,
+):
     """Keep remote source execution separate from the existing federated pool."""
+    resolved_format = export_format or getattr(request, "format", "parquet")
     if request.quack_service_id:
         from core.services.quack_service import quack_query_context
         from core.services.quack_results import quack_parquet_projection
@@ -84,7 +117,7 @@ def _export_execution_context(request, sql_query, query_id, deadline):
             with quack_query_context(
                 request.quack_service_id, sql_query, query_id
             ) as (connection, remote_sql):
-                if request.format == "parquet":
+                if resolved_format == "parquet":
                     remote_sql, _columns = quack_parquet_projection(
                         connection, remote_sql, directory
                     )
@@ -122,43 +155,70 @@ def export_query_results(
     request: QueryResultExportRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
 ):
-    """将 SQL 查询结果导出为 Parquet 或 CSV 文件（服务端 COPY，避免浏览器内存限制）。"""
+    """将 SQL 查询结果导出为 Parquet、CSV 或财务级 Excel（单表 / 多 Sheet）。"""
     from routers.query_sql_utils import (
         apply_federated_row_limit_choice,
         prepare_query_for_embedding,
     )
 
-    sql_query = apply_federated_row_limit_choice(
-        request.sql.strip().rstrip(";"), request.apply_row_limit, request.attach_databases,
-        doris_native=request.doris_native,
-    )
-    if not sql_query:
-        raise APIValidationError("SQL cannot be empty")
+    if request.sheets is not None:
+        if request.format != "xlsx":
+            raise APIValidationError("Multi-sheet export is only supported for xlsx format")
+        if len(request.sheets) == 0:
+            raise APIValidationError("At least one sheet is required for multi-sheet export")
+        raw_sheet_specs = request.sheets
+    else:
+        raw_sql = (request.sql or "").strip()
+        if not raw_sql:
+            raise APIValidationError("SQL cannot be empty")
+        raw_sheet_specs = [
+            ExcelSheetExportSpec(
+                sheet_name=(request.sheet_name or "Result").strip() or "Result",
+                sql=raw_sql,
+                attach_databases=request.attach_databases,
+                quack_service_id=request.quack_service_id,
+                doris_native=request.doris_native,
+                apply_row_limit=request.apply_row_limit,
+            )
+        ]
 
-    if not request.quack_service_id:
-        _ensure_read_only(sql_query)
-    if request.quack_service_id and request.attach_databases:
-        raise APIValidationError("Quack exports cannot include local database attachments")
-    embedded_sql = prepare_query_for_embedding(sql_query)
+    prepared_sheets = []
+    for spec in raw_sheet_specs:
+        sql_query = apply_federated_row_limit_choice(
+            spec.sql.strip().rstrip(";"),
+            spec.apply_row_limit,
+            spec.attach_databases,
+            doris_native=spec.doris_native,
+        )
+        if not sql_query:
+            raise APIValidationError("SQL cannot be empty")
+        if not spec.quack_service_id:
+            _ensure_read_only(sql_query)
+        if spec.quack_service_id and spec.attach_databases:
+            raise APIValidationError("Quack exports cannot include local database attachments")
+        prepared_sheets.append((spec, sql_query, prepare_query_for_embedding(sql_query)))
 
     exports_dir = str(config_manager.get_exports_dir())
     os.makedirs(exports_dir, exist_ok=True)
 
     file_id = str(uuid.uuid4())
-    ext = "parquet" if request.format == "parquet" else "csv"
+    ext = request.format
     file_path = os.path.join(exports_dir, f"{file_id}.{ext}")
 
     query_id = f"sync:{x_request_id}" if x_request_id else f"export:{uuid.uuid4()}"
     timeout_s = int(config_manager.get_app_config().federated_query_timeout or 300)
     deadline = time.monotonic() + timeout_s
-    conn_ctx = _export_execution_context(request, sql_query, query_id, deadline)
+    has_quack_sheet = any(bool(spec.quack_service_id) for spec, _, _ in prepared_sheets)
 
-    # Newlines keep a terminal ``-- comment`` from swallowing COPY's closing parenthesis.
+    first_spec, first_sql_query, first_embedded_sql = prepared_sheets[0]
     copy_sql = (
-        f"COPY (\n{embedded_sql}\n) TO '{file_path}' "
+        f"COPY (\n{first_embedded_sql}\n) TO '{file_path}' "
         f"(FORMAT {'PARQUET' if request.format == 'parquet' else 'CSV'})"
+        if request.format in ("parquet", "csv")
+        else first_embedded_sql
     )
     row_count = 0
+    sheet_stats: List[dict] = []
     timed_out = False
 
     def _on_timeout() -> None:
@@ -171,23 +231,56 @@ def export_query_results(
         timer = threading.Timer(timeout_s, _on_timeout)
         timer.start()
         try:
-            with conn_ctx as (con, execution_sql):
-                prepared_copy = (
-                    f"COPY (\n{execution_sql}\n) TO '{file_path}' "
-                    f"(FORMAT {'PARQUET' if request.format == 'parquet' else 'CSV'})"
+            if request.format == "xlsx":
+                writer = FinancialExcelWorkbookWriter()
+                for spec, sheet_sql, _ in prepared_sheets:
+                    if timed_out:
+                        raise duckdb.InterruptException("Export timed out")
+                    with _export_execution_context(
+                        spec,
+                        sheet_sql,
+                        query_id,
+                        deadline,
+                        export_format="xlsx",
+                    ) as (con, execution_sql):
+                        if not spec.quack_service_id:
+                            check_query_xlsx_row_limit(
+                                con,
+                                execution_sql,
+                                sheet_name=spec.sheet_name,
+                            )
+                        cursor = con.execute(execution_sql)
+                        row_count += writer.write_cursor_sheet(
+                            cursor,
+                            sheet_name=spec.sheet_name,
+                        )
+                        finalize_query_if_not_cancelled(query_id)
+                sheet_stats = writer.save(file_path)
+            else:
+                conn_ctx = _export_execution_context(
+                    first_spec,
+                    first_sql_query,
+                    query_id,
+                    deadline,
+                    export_format=request.format,
                 )
-                copy_result = con.execute(prepared_copy).fetchone()
-                row_count = int(copy_result[0]) if copy_result else 0
-                if ext == "csv":
-                    # DuckDB writes UTF-8 without a signature. Stream a copy so
-                    # Excel can detect the encoding without loading large exports.
-                    with TemporaryDirectory(dir=exports_dir) as staging_dir:
-                        staged_path = os.path.join(staging_dir, "export.csv")
-                        with open(file_path, "rb") as original, open(staged_path, "wb") as staged:
-                            staged.write(BOM_UTF8)
-                            shutil.copyfileobj(original, staged)
-                        os.replace(staged_path, file_path)
-                finalize_query_if_not_cancelled(query_id)
+                with conn_ctx as (con, execution_sql):
+                    prepared_copy = (
+                        f"COPY (\n{execution_sql}\n) TO '{file_path}' "
+                        f"(FORMAT {'PARQUET' if request.format == 'parquet' else 'CSV'})"
+                    )
+                    copy_result = con.execute(prepared_copy).fetchone()
+                    row_count = int(copy_result[0]) if copy_result else 0
+                    if ext == "csv":
+                        # DuckDB writes UTF-8 without a signature. Stream a copy so
+                        # Excel can detect the encoding without loading large exports.
+                        with TemporaryDirectory(dir=exports_dir) as staging_dir:
+                            staged_path = os.path.join(staging_dir, "export.csv")
+                            with open(file_path, "rb") as original, open(staged_path, "wb") as staged:
+                                staged.write(BOM_UTF8)
+                                shutil.copyfileobj(original, staged)
+                            os.replace(staged_path, file_path)
+                    finalize_query_if_not_cancelled(query_id)
         finally:
             timer.cancel()
 
@@ -196,7 +289,12 @@ def export_query_results(
             config_manager.get_app_config().duckdb_auto_explain_threshold_ms or 0, 0
         )
         # 仅在确实需要 EXPLAIN 时才额外获取连接，避免每次导出多占一个池连接
-        if explain_threshold and elapsed_ms >= explain_threshold and not request.quack_service_id:
+        if (
+            explain_threshold
+            and elapsed_ms >= explain_threshold
+            and not has_quack_sheet
+            and len(prepared_sheets) == 1
+        ):
             with with_duckdb_connection() as metrics_con:
                 log_query_duration(
                     metrics_con,
@@ -215,15 +313,28 @@ def export_query_results(
             )
 
         download_url = f"/api/query-results/export/{file_id}/download"
+        response_data = {
+            "file_id": file_id,
+            "download_url": download_url,
+            "format": request.format,
+            "row_count_estimate": row_count,
+        }
+        if request.format == "xlsx":
+            response_data["sheet_count"] = len(sheet_stats)
+            response_data["sheets"] = sheet_stats
         return create_success_response(
-            data={
-                "file_id": file_id,
-                "download_url": download_url,
-                "format": request.format,
-                "row_count_estimate": row_count,
-            },
+            data=response_data,
             message_code=MessageCode.OPERATION_SUCCESS,
             message="Export completed",
+        )
+    except XlsxRowLimitError as exc:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        return error_json_response(
+            400,
+            MessageCode.XLSX_ROW_LIMIT_EXCEEDED,
+            str(exc),
+            details=exc.to_error_details(),
         )
     except QuackError as exc:
         if os.path.exists(file_path):
@@ -262,7 +373,7 @@ def export_query_results(
             f"Export failed: {safe_message}",
         )
     finally:
-        if request.quack_service_id:
+        if has_quack_sheet:
             connection_registry.forget_publication(query_id)
 
 
@@ -279,17 +390,12 @@ def download_query_export(file_id: str, filename: Optional[str] = None):
     safe_name = safe_filename_base(filename) if filename else ""
 
     exports_dir = str(config_manager.get_exports_dir())
-    for ext in ("parquet", "csv"):
+    for ext in _EXPORT_EXTENSIONS:
         path = os.path.join(exports_dir, f"{file_id}.{ext}")
         if os.path.isfile(path):
-            media = (
-                "application/octet-stream"
-                if ext == "parquet"
-                else "text/csv"
-            )
             return FileResponse(
                 path,
-                media_type=media,
+                media_type=_EXPORT_MEDIA_TYPES[ext],
                 filename=f"{safe_name or 'query_export'}.{ext}",
             )
 
@@ -309,7 +415,7 @@ class SaveExportToPathRequest(BaseModel):
 def _find_export_file(file_id: str) -> Optional[str]:
     """按 file_id 定位 exports 目录里的导出文件(与下载端点同一查找规则)。"""
     exports_dir = str(config_manager.get_exports_dir())
-    for ext in ("parquet", "csv"):
+    for ext in _EXPORT_EXTENSIONS:
         path = os.path.join(exports_dir, f"{file_id}.{ext}")
         if os.path.isfile(path):
             return path

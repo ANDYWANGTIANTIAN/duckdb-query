@@ -164,8 +164,8 @@ jobs:
           if-no-files-found: ignore
 
       # ---- 离线全量包(第二资产,不进更新通道) ----
-      # 标准包只含 excel 扩展、Windows 用 WebView2 downloadBootstrapper(~90MB);
-      # -offline 包给内网/无外网环境:全量 DuckDB 扩展(excel/httpfs/mysql/postgres),
+      # 标准包只含 excel/autocomplete 扩展、Windows 用 WebView2 downloadBootstrapper(~90MB);
+      # -offline 包给内网/无外网环境:全量 DuckDB 扩展(excel/autocomplete/httpfs/mysql/postgres),
       # Windows 另内嵌 WebView2 离线安装器。overlay 配置关闭 updater 产物,
       # latest.json/更新通道始终指向瘦包(已装用户的扩展在用户目录,更新不受影响)。
       - name: Fetch full extensions (offline bundle)

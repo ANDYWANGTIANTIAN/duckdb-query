@@ -121,7 +121,7 @@ describe('DownloadResultDialog 下载链路', () => {
     expect(screen.getByRole('radio', { name: 'Parquet' })).toBeEnabled();
     expect(screen.getByRole('radio', { name: 'JSON' })).toBeEnabled();
     expect(screen.getByRole('radio', { name: 'Excel' })).toHaveAccessibleDescription(
-      '电子表格格式，最多 1,048,575 行'
+      '电子表格格式，最多 1,048,575 行（保留财务精度与编码文本）'
     );
   });
 
@@ -143,7 +143,7 @@ describe('DownloadResultDialog 下载链路', () => {
     );
   });
 
-  it('结果超过 Excel 单工作表容量时禁用 Excel', () => {
+  it('结果超过 Excel 单工作表容量时禁用 Excel 并引导改存 CSV 或 Parquet', () => {
     render(
       <DownloadResultDialog
         open
@@ -154,7 +154,11 @@ describe('DownloadResultDialog 下载链路', () => {
       />
     );
 
-    expect(screen.getByRole('radio', { name: 'Excel' })).toBeDisabled();
+    const excelRadio = screen.getByRole('radio', { name: 'Excel' });
+    expect(excelRadio).toBeDisabled();
+    expect(excelRadio).toHaveAccessibleDescription(
+      '当前结果超 1,048,576 行工作表上限，Excel 已禁用，请改存 CSV 或 Parquet'
+    );
   });
 
   it('切换到超限任务时将已选 Excel 重置为 CSV', async () => {

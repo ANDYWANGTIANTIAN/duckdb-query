@@ -150,6 +150,13 @@ CATALOG: Dict[str, ExtensionSpec] = {
         "Connect to Oracle (community extension)", source="community",
     ),
     # ---- 能力增强 ----
+    "autocomplete": _extension("autocomplete",
+        CATEGORY_CAPABILITY,
+        "DuckDB 原生 SQL 语法自动补全（sql_auto_complete）",
+        "DuckDB native SQL syntax autocomplete (sql_auto_complete)",
+        "SELECT * FROM sql_auto_complete('SEL')",
+        bundled=True,
+    ),
     "encodings": _extension("encodings",
         CATEGORY_CAPABILITY,
         "读取 GBK 等非 UTF-8 编码文件",

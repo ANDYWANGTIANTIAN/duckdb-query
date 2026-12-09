@@ -23,7 +23,8 @@ _MAX_INTEGER_STRING_DIGITS = 18
 
 _IDENTIFIER_NAME_RE = re.compile(
     r"(^id$|_id$|^id_|_id_|^code$|_code$|code_|sku|serial|barcode|account|phone|zip|postal|order_no|tracking"
-    r"|单号|编号|编码|号码|手机|电话|身份证|证件|卡号|账号|账户|工号|邮编)",
+    r"|voucher_no|voucher_code|voucher_id|invoice_no|invoice_code|tax_id|tax_no|cert_no|bank_acct|acct_no|gl_code|subject_code"
+    r"|单号|编号|编码|代码|号码|凭证号|发票号|合同号|流水号|税号|识别号|手机|电话|身份证|证件|卡号|账号|账户|工号|邮编)",
     re.IGNORECASE,
 )
 

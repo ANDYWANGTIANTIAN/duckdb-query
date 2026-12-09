@@ -28,16 +28,15 @@ def _engine_metadata() -> tuple[str, str]:
 
 DUCK_VERSION, DUCK_PLATFORM = _engine_metadata()
 # json/parquet 为 1.5 内建自动加载,无需单独文件。
-# v1.2.0 起桌面包只预置 excel(本地导入/导出属离线场景):mysql/postgres/httpfs
-# 合计约 76MB,其使用前提本就是有网络(连远程库/读远程文件),改为扩展页按需
-# 下载或查询时 DuckDB autoinstall。启动阶段只 LOAD 不 INSTALL(见
-# duckdb_engine._install_duckdb_extensions),未预置扩展不会造成受限网络下的
-# 启动联网卡顿("本地引擎启动超时")。
+# 离线工作台预置 excel 与 autocomplete：本地导入导出及 sql_auto_complete()
+# 原生 SQL 补全均可完全断网即用；mysql/postgres/httpfs 由 --full 离线全量包提供，
+# 或在扩展页按需下载。启动阶段只 LOAD 不 INSTALL（见 _install_duckdb_extensions），
+# 未预置扩展不会造成受限网络下的启动联网卡顿。
 # Artifact names must match DuckDB's canonical on-disk lookup names.
-EXTS = ("excel",)
+EXTS = ("excel", "autocomplete")
 
-# --full(离线全量包):内网/无外网环境一次装齐,联邦查询开箱即用
-FULL_EXTS = ("excel", "httpfs", "mysql_scanner", "postgres_scanner")
+# --full(离线全量包):内网/无外网环境一次装齐,本地与联邦查询开箱即用
+FULL_EXTS = ("excel", "autocomplete", "httpfs", "mysql_scanner", "postgres_scanner")
 
 # Cloudflare 屏蔽 Python 默认 UA,需设置浏览器 UA
 _HEADERS = {"User-Agent": "Mozilla/5.0"}

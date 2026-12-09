@@ -366,7 +366,8 @@
       "csvDescription": "Universal format, can be opened with Excel",
       "parquetDescription": "Columnar format for analytics tools",
       "jsonDescription": "Structured format for programmatic use",
-      "xlsxDescription": "Spreadsheet format, up to 1,048,575 rows",
+      "xlsxDescription": "Spreadsheet format, up to 1,048,575 rows (financial formatting & text codes)",
+      "xlsxLimitExceededHint": "Result exceeds the 1,048,576-row Excel sheet limit; please save as CSV or Parquet instead",
       "download": "Download",
       "success": "Download successful",
       "failed": "Download failed: {{message}}"
@@ -574,13 +575,19 @@
         "availableColumns": "Available Columns",
         "noColumns": "No columns found"
       },
-      "exportExcel": "Export Excel",
+      "exportExcel": "Export Excel (current grid)",
+      "exportExcelServerFull": "Export Excel (financial, all rows)",
+      "exportExcelServerLimited": "Export Excel (financial, limited rows)",
+      "exportExcelMultiSheet": "Export all result tabs as multi-sheet Excel ({{count}})",
+      "exportExcelFailed": "Excel export failed",
+      "exportExcelNoMultiSheetTabs": "No exportable result tabs",
+      "xlsxRowLimitExceeded": "Result exceeds the Excel worksheet limit (1,048,576 rows); please export as CSV or Parquet instead",
       "exportNoSql": "No SQL to export",
       "exportParquetFailed": "Parquet export failed",
       "exportParquetServer": "Export Parquet (server-side)",
       "exportParquetServerFull": "Export Parquet (server, all rows)",
       "exportParquetServerLimited": "Export Parquet (server, limited rows)",
-      "exportHint": "CSV / Excel / JSON export the {{rows}} rows currently loaded in the grid (truncated by the query row limit — may not be the full result). For the full result use \"Parquet (server)\" or an async task download"
+      "exportHint": "CSV / Excel (current grid) / JSON export the {{rows}} loaded grid rows only. For full results with preserved currency formats and long text codes, use \"Excel (financial)\", \"Parquet (server)\", or an async task download"
     },
     "filter": {
       "title": "Filter Conditions",

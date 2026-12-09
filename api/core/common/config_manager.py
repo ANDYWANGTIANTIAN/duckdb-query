@@ -217,10 +217,11 @@ class AppConfig:
                 "http://tauri.localhost",   # Windows webview 源
             ]
 
-        # 设置默认 DuckDB 扩展（包含联邦查询扩展）
+        # 设置默认 DuckDB 扩展（含离线 excel/autocomplete 及联邦查询扩展）
         if self.duckdb_extensions is None:
             self.duckdb_extensions = [
                 "excel",
+                "autocomplete",
                 "json",
                 "parquet",
                 "httpfs",

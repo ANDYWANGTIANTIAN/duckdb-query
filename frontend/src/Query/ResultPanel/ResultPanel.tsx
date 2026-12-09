@@ -5,12 +5,14 @@
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Database, AlertCircle, Loader2, Sparkles } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   exportQueryResults,
   getQueryExportDownloadUrl,
   saveQueryExportToPath,
   toAttachDatabasesPayload,
   runAgent,
+  type ExcelSheetExportSpec,
   type PushdownInfo,
 } from '@/api';
 import {
@@ -307,34 +309,147 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   }, [autoOpenImportDialog, handleImportClick, onAutoOpenImportDialogConsumed]);
 
 
-  const handleExportParquetServer = useCallback(async (applyRowLimit: boolean) => {
-    // 基础 SQL 优先(无系统预览 LIMIT):全量导出才是真全量;生成式面板(JOIN/SET/Pivot)的
-    // query.sql 烤入了预览 LIMIT,不能用作导出输入(复审 P1)
-    const sql = useMultiTabGrids
-      ? (activeTab?.query.baseSql ?? activeTab?.query.sql)?.trim()
-      : (currentBaseSQL ?? currentSQL)?.trim();
-    if (!sql) {
-      showErrorToast(t, 'EXPORT_NO_SQL', t('query.result.exportNoSql', '无 SQL 可导出'));
+  const extractApiErrorCode = (err: unknown): string | undefined => {
+    if (!err || typeof err !== 'object') return undefined;
+    const candidate = err as { code?: unknown; messageCode?: unknown };
+    if (typeof candidate.code === 'string' && candidate.code) return candidate.code;
+    if (typeof candidate.messageCode === 'string' && candidate.messageCode) {
+      return candidate.messageCode;
+    }
+    return undefined;
+  };
+
+  const handleServerExportByFormat = useCallback(
+    async (format: 'parquet' | 'xlsx', applyRowLimit: boolean) => {
+      // 基础 SQL 优先(无系统预览 LIMIT):全量导出才是真全量;生成式面板(JOIN/SET/Pivot)的
+      // query.sql 烤入了预览 LIMIT,不能用作导出输入(复审 P1)
+      const sql = useMultiTabGrids
+        ? (activeTab?.query.baseSql ?? activeTab?.query.sql)?.trim()
+        : (currentBaseSQL ?? currentSQL)?.trim();
+      if (!sql) {
+        showErrorToast(t, 'EXPORT_NO_SQL', t('query.result.exportNoSql', '无 SQL 可导出'));
+        return;
+      }
+      const defaultFileName = format === 'xlsx' ? 'query_result.xlsx' : 'query_result.parquet';
+      const sheetName = format === 'xlsx'
+        ? (useMultiTabGrids ? activeTab?.label : singleResultSlotLabel) || 'Result'
+        : undefined;
+      try {
+        // 桌面:先让用户经原生存盘对话框选路径,再服务端导出并直写过去
+        // (免浏览器跳转、免二次落盘);Web 维持浏览器流式下载
+        let targetPath: string | null = null;
+        if (isTauri()) {
+          targetPath = await pickSavePath(defaultFileName);
+          if (!targetPath) return; // 用户取消
+        }
+        const result = await exportQueryResults({
+          quack_service_id: effectiveSource?.type === 'quack' ? effectiveSource.connectionId : undefined,
+          ...(effectiveSource?.dorisNative === false ? { doris_native: false } : {}),
+          sql,
+          format,
+          ...(sheetName ? { sheet_name: sheetName } : {}),
+          apply_row_limit: applyRowLimit,
+          // attach 必须取自 effectiveSource(单槽=source / 多页=activeTab.query.source),
+          // 与图表视图同源;原来的 attachDatabases prop 父级并不可靠传递,联邦导出会
+          // 拿不到 ATTACH → "schema xxx does not exist"(与 effectiveSQL 配套)。
+          attach_databases: toAttachDatabasesPayload(effectiveAttachDatabases),
+        });
+        if (targetPath) {
+          await saveQueryExportToPath(result.file_id, { targetPath });
+          showSavedToToast(t, targetPath);
+          return;
+        }
+        const url = getQueryExportDownloadUrl(result.download_url);
+        openExternal(url);
+        showDownloadStartedToast(t);
+      } catch (err) {
+        if (extractApiErrorCode(err) === 'XLSX_ROW_LIMIT_EXCEEDED') {
+          toast.error(
+            t(
+              'query.result.xlsxRowLimitExceeded',
+              '单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出'
+            ),
+            { duration: 9000 }
+          );
+          return;
+        }
+        showErrorToast(
+          t,
+          err instanceof Error ? err : 'EXPORT_FAILED',
+          format === 'xlsx'
+            ? t('query.result.exportExcelFailed', 'Excel 导出失败')
+            : t('query.result.exportParquetFailed', 'Parquet 导出失败')
+        );
+      }
+    },
+    [
+      useMultiTabGrids,
+      activeTab?.query.sql,
+      activeTab?.query.baseSql,
+      activeTab?.label,
+      singleResultSlotLabel,
+      currentSQL,
+      currentBaseSQL,
+      effectiveAttachDatabases,
+      effectiveSource,
+      t,
+    ]
+  );
+
+  const handleExportParquetServer = useCallback(
+    (applyRowLimit: boolean) => handleServerExportByFormat('parquet', applyRowLimit),
+    [handleServerExportByFormat]
+  );
+
+  const handleExportExcelServer = useCallback(
+    (applyRowLimit: boolean) => handleServerExportByFormat('xlsx', applyRowLimit),
+    [handleServerExportByFormat]
+  );
+
+  const exportableTabs = resultTabs.filter(
+    (tab) => !tab.result.error && !!(tab.query.baseSql ?? tab.query.sql)?.trim()
+  );
+  const multiSheetExportCount = retainQueryResults ? exportableTabs.length : 0;
+
+  const handleExportMultiSheetExcel = useCallback(async () => {
+    const sheets: ExcelSheetExportSpec[] = resultTabs
+      .filter((tab) => !tab.result.error)
+      .map((tab) => {
+        const tabSql = (tab.query.baseSql ?? tab.query.sql)?.trim() ?? '';
+        const sheetLabel =
+          tab.labelSeq !== undefined
+            ? t('query.result.tabLabel', { defaultValue: '结果_{{n}}', n: tab.labelSeq })
+            : tab.label || tab.id;
+        return {
+          sheet_name: sheetLabel,
+          sql: tabSql,
+          attach_databases: toAttachDatabasesPayload(tab.query.source?.attachDatabases),
+          quack_service_id:
+            tab.query.source?.type === 'quack' ? tab.query.source.connectionId : undefined,
+          ...(tab.query.source?.dorisNative === false ? { doris_native: false } : {}),
+          apply_row_limit: false,
+        };
+      })
+      .filter((spec) => spec.sql.length > 0);
+
+    if (sheets.length === 0) {
+      showErrorToast(
+        t,
+        'EXPORT_NO_DATA',
+        t('query.result.exportExcelNoMultiSheetTabs', '没有可导出的查询结果标签页')
+      );
       return;
     }
+
     try {
-      // 桌面:先让用户经原生存盘对话框选路径,再服务端导出并直写过去
-      // (免浏览器跳转、免二次落盘);Web 维持浏览器流式下载
       let targetPath: string | null = null;
       if (isTauri()) {
-        targetPath = await pickSavePath('query_result.parquet');
-        if (!targetPath) return; // 用户取消
+        targetPath = await pickSavePath('query_results_multi_sheet.xlsx');
+        if (!targetPath) return;
       }
       const result = await exportQueryResults({
-        quack_service_id: effectiveSource?.type === 'quack' ? effectiveSource.connectionId : undefined,
-        ...(effectiveSource?.dorisNative === false ? { doris_native: false } : {}),
-        sql,
-        format: 'parquet',
-        apply_row_limit: applyRowLimit,
-        // attach 必须取自 effectiveSource(单槽=source / 多页=activeTab.query.source),
-        // 与图表视图同源;原来的 attachDatabases prop 父级并不可靠传递,联邦导出会
-        // 拿不到 ATTACH → "schema xxx does not exist"(与 effectiveSQL 配套)。
-        attach_databases: toAttachDatabasesPayload(effectiveAttachDatabases),
+        format: 'xlsx',
+        sheets,
       });
       if (targetPath) {
         await saveQueryExportToPath(result.file_id, { targetPath });
@@ -345,22 +460,23 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       openExternal(url);
       showDownloadStartedToast(t);
     } catch (err) {
+      if (extractApiErrorCode(err) === 'XLSX_ROW_LIMIT_EXCEEDED') {
+        toast.error(
+          t(
+            'query.result.xlsxRowLimitExceeded',
+            '单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出'
+          ),
+          { duration: 9000 }
+        );
+        return;
+      }
       showErrorToast(
         t,
         err instanceof Error ? err : 'EXPORT_FAILED',
-        t('query.result.exportParquetFailed', 'Parquet 导出失败')
+        t('query.result.exportExcelFailed', 'Excel 导出失败')
       );
     }
-  }, [
-    useMultiTabGrids,
-    activeTab?.query.sql,
-    activeTab?.query.baseSql,
-    currentSQL,
-    currentBaseSQL,
-    effectiveAttachDatabases,
-    effectiveSource,
-    t,
-  ]);
+  }, [resultTabs, t]);
 
   const handleRefreshActiveTab = useCallback(() => {
     if (useMultiTabGrids && activeResultTabId && onRefreshTab) {
@@ -385,10 +501,17 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
     onExportCsv: () => getActiveGridApi()?.exportDataAsCsv(),
     onExportExcel: () => getActiveGridApi()?.exportDataAsExcel(),
     onExportJson: () => getActiveGridApi()?.exportDataAsJson(),
-    // Demo:Parquet 导出走服务端 → 关闭(CSV/Excel/JSON 是客户端导出,保留)
+    // Demo:服务端 Parquet / 财务 Excel 导出走服务端 → 关闭(CSV/Excel/JSON 是客户端导出,保留)
     onExportParquet: !IS_DEMO && (currentSQL || activeTab?.query.sql)
       ? handleExportParquetServer
       : undefined,
+    onExportExcelServer: !IS_DEMO && (currentSQL || activeTab?.query.sql)
+      ? handleExportExcelServer
+      : undefined,
+    onExportMultiSheetExcel: !IS_DEMO && multiSheetExportCount >= 2
+      ? handleExportMultiSheetExcel
+      : undefined,
+    multiSheetExportCount,
     onToggleFullscreen: handleToggleFullscreen,
     isFullscreen,
     // Demo:结果存为 DuckDB 表走服务端 → 隐藏

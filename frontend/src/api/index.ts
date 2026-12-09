@@ -293,6 +293,7 @@ export {
     exportQueryResults,
     getQueryExportDownloadUrl,
     saveQueryExportToPath,
+    type ExcelSheetExportSpec,
     type QueryResultExportPayload,
     type QueryResultExportResult,
     type QueryExportSaveToPathResult,

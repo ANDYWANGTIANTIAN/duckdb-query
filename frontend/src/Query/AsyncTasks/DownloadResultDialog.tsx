@@ -110,10 +110,15 @@ export const DownloadResultDialog: React.FC<DownloadResultDialogProps> = ({
     {
       value: 'xlsx',
       label: 'Excel',
-      description: t(
-        'async.download.xlsxDescription',
-        '电子表格格式，最多 1,048,575 行'
-      ),
+      description: xlsxDisabled
+        ? t(
+            'async.download.xlsxLimitExceededHint',
+            '当前结果超 1,048,576 行工作表上限，Excel 已禁用，请改存 CSV 或 Parquet'
+          )
+        : t(
+            'async.download.xlsxDescription',
+            '电子表格格式，最多 1,048,575 行（保留财务精度与编码文本）'
+          ),
       icon: FileSpreadsheet,
       disabled: xlsxDisabled,
     },

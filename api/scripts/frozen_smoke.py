@@ -297,6 +297,61 @@ def main() -> None:
             )
         print("  ok excel/.xls stack importable (calamine reachable)")
 
+        # Offline SQL autocomplete + financial Excel (.xlsx) export + row-limit guard
+        import io
+        import zipfile
+
+        status, ac_body = _post_json(
+            port, "/api/duckdb/autocomplete", {"sql": "SEL", "cursor_offset": 3}
+        )
+        _check("autocomplete status", status, 200)
+        _check("autocomplete non-empty", len(ac_body["data"]["items"]) > 0, True)
+
+        status, _ = _post_json(port, "/api/duckdb/execute", {
+            "sql": (
+                "SELECT '001001'::VARCHAR AS subject_code, "
+                "'6222021234567890123'::VARCHAR AS bank_acct, "
+                "1234567.89::DECIMAL(18,2) AS debit_amount"
+            ),
+            "save_as_table": "frozen_smoke_cpa",
+        })
+        _check("cpa fixture status", status, 200)
+
+        status, export_body = _post_json(port, "/api/query-results/export", {
+            "format": "xlsx",
+            "sheets": [
+                {"sheet_name": "TrialBalance", "sql": "SELECT * FROM frozen_smoke_cpa"},
+                {"sheet_name": "Summary", "sql": "SELECT COUNT(*) AS row_cnt FROM frozen_smoke_cpa"},
+            ],
+        })
+        _check("financial xlsx export status", status, 200)
+        _check("financial xlsx sheet_count", export_body["data"]["sheet_count"], 2)
+
+        download_url = export_body["data"]["download_url"]
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{download_url}", timeout=30) as resp:
+            xlsx_bytes = resp.read()
+        with zipfile.ZipFile(io.BytesIO(xlsx_bytes)) as zf:
+            names = set(zf.namelist())
+            _check("xlsx has sheet1.xml", "xl/worksheets/sheet1.xml" in names, True)
+            _check("xlsx has sheet2.xml", "xl/worksheets/sheet2.xml" in names, True)
+            styles_xml = zf.read("xl/styles.xml").decode("utf-8", errors="replace")
+            _check("xlsx thousand separator fmt", "#,##0.00" in styles_xml, True)
+            text_payload = "".join(
+                zf.read(member).decode("utf-8", errors="replace")
+                for member in names
+                if member in ("xl/sharedStrings.xml", "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml")
+            )
+            _check("xlsx preserves leading zeros", "001001" in text_payload, True)
+            _check("xlsx preserves 19-digit bank code", "6222021234567890123" in text_payload, True)
+            _check("xlsx avoids scientific notation", "E+18" in text_payload, False)
+
+        status, over_limit = _post_json(port, "/api/query-results/export", {
+            "sql": "SELECT * FROM range(1048576) AS t(n)",
+            "format": "xlsx",
+        })
+        _check("xlsx over-limit status", status, 400)
+        _check("xlsx over-limit error code", over_limit["error"]["code"], "XLSX_ROW_LIMIT_EXCEEDED")
+
     except SystemExit:
         if stderr_path.exists():
             tail = stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]

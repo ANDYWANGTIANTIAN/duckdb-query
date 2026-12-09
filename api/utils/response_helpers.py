@@ -121,6 +121,7 @@ class MessageCode(str, Enum):
     EXCEL_SHEETS_INSPECTED = "EXCEL_SHEETS_INSPECTED"
     EXCEL_SHEETS_IMPORTED = "EXCEL_SHEETS_IMPORTED"
     EXCEL_IMPORT_FAILED = "EXCEL_IMPORT_FAILED"
+    XLSX_ROW_LIMIT_EXCEEDED = "XLSX_ROW_LIMIT_EXCEEDED"
 
     # ==================== 粘贴数据相关 ====================
     PASTE_DATA_SUCCESS = "PASTE_DATA_SUCCESS"
@@ -281,6 +282,7 @@ DEFAULT_MESSAGES = {
     MessageCode.EXCEL_SHEETS_INSPECTED: "Excel 表格检查成功",
     MessageCode.EXCEL_SHEETS_IMPORTED: "Excel 表格导入成功",
     MessageCode.EXCEL_IMPORT_FAILED: "Excel 导入失败",
+    MessageCode.XLSX_ROW_LIMIT_EXCEEDED: "单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出",
 
     # ==================== 粘贴数据相关 ====================
     MessageCode.PASTE_DATA_SUCCESS: "粘贴数据成功",

@@ -85,6 +85,7 @@
   "EXCEL_SHEETS_INSPECTED": "Excel sheets inspected successfully",
   "EXCEL_SHEETS_IMPORTED": "Excel sheets imported successfully",
   "EXCEL_IMPORT_FAILED": "Excel import failed",
+  "XLSX_ROW_LIMIT_EXCEEDED": "Result exceeds the Excel worksheet limit (1,048,576 rows); please export as CSV or Parquet instead",
   "PASTE_DATA_SUCCESS": "Paste data successful",
   "PASTE_DATA_FAILED": "Paste data failed",
   "FAVORITES_RETRIEVED": "Favorites retrieved successfully",

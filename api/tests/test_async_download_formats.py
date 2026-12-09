@@ -5,6 +5,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+import openpyxl
 import pytest
 
 from core.database.duckdb_engine import with_duckdb_connection
@@ -24,7 +25,7 @@ def _completed_task(task_id: str, table_name: str) -> AsyncTask:
     )
 
 
-def _stage_bundled_excel_extension() -> None:
+def _has_bundled_excel_extension() -> bool:
     with with_duckdb_connection() as con:
         extension_dir = con.execute(
             "SELECT current_setting('extension_directory')"
@@ -40,10 +41,11 @@ def _stage_bundled_excel_extension() -> None:
         / "excel.duckdb_extension"
     )
     if not source.exists():
-        pytest.skip(f"Bundled Excel extension is unavailable for {platform}")
+        return False
     target = Path(extension_dir) / version / platform / source.name
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
+    return True
 
 
 @pytest.mark.parametrize("format", ["json", "xlsx"])
@@ -54,9 +56,6 @@ def test_generate_download_file_executes_structured_copy_format(
     table_name = f"async_export_{uuid.uuid4().hex[:8]}"
     task_id = uuid.uuid4().hex
     target = tmp_path / f"result.{format}"
-
-    if format == "xlsx":
-        _stage_bundled_excel_extension()
 
     with with_duckdb_connection() as con:
         con.execute(
@@ -81,6 +80,15 @@ def test_generate_download_file_executes_structured_copy_format(
                 {"id": 2, "name": None},
             ]
         else:
+            wb = openpyxl.load_workbook(target)
+            ws = wb.active
+            assert [ws["A1"].value, ws["B1"].value] == ["id", "name"]
+            xlsx_rows = sorted(
+                [(str(r[0]), r[1]) for r in ws.iter_rows(min_row=2, values_only=True)],
+                key=lambda item: item[0],
+            )
+            assert xlsx_rows == [("1", "中文"), ("2", None)]
+            if _has_bundled_excel_extension():
                 with with_duckdb_connection() as con:
                     rows = con.execute(
                         "SELECT id, name FROM read_xlsx(?, all_varchar=true) ORDER BY id",

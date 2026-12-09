@@ -63,25 +63,19 @@ SUPPORTED_EXTERNAL_TYPES = {"mysql", "postgresql", "oracle", "sqlite", "duckdb",
 
 # 单一来源,避免下载与桌面直写两条路径各写一份格式白名单。
 LOCAL_EXPORT_FORMATS = ("csv", "parquet", "json", "xlsx")
-XLSX_MAX_DATA_ROWS = 1_048_575
 
-
-class XlsxRowLimitError(ValueError):
-    """Raised when an async result cannot fit in one XLSX worksheet."""
+from core.data.financial_excel_export import (  # noqa: E402
+    XLSX_MAX_DATA_ROWS,
+    XlsxRowLimitError,
+    export_table_to_financial_xlsx,
+    validate_xlsx_row_count,
+)
 
 
 def _validate_xlsx_row_count(format: str, row_count: Any) -> None:
     if format != "xlsx" or row_count is None:
         return
-    try:
-        normalized_count = int(row_count)
-    except (TypeError, ValueError):
-        return
-    if normalized_count > XLSX_MAX_DATA_ROWS:
-        raise XlsxRowLimitError(
-            "Excel export supports at most "
-            f"{XLSX_MAX_DATA_ROWS:,} data rows; this result has {normalized_count:,} rows"
-        )
+    validate_xlsx_row_count(row_count, max_data_rows=XLSX_MAX_DATA_ROWS)
 
 
 def _normalize_non_finite_json(source_path: str, target_path: str) -> None:
@@ -890,6 +884,14 @@ def _serve_task_download(task_id: str, fmt: str):
         )
     except BaseAPIException:
         raise
+    except XlsxRowLimitError as e:
+        logger.warning(f"XLSX export row limit exceeded: {task_id}, error: {str(e)}")
+        return error_json_response(
+            400,
+            MessageCode.XLSX_ROW_LIMIT_EXCEEDED,
+            str(e),
+            details=e.to_error_details({"task_id": task_id}),
+        )
     except ValueError as e:
         logger.warning(f"Failed to generate download file: {task_id}, error: {str(e)}")
         return error_json_response(
@@ -973,6 +975,13 @@ async def export_task_result_to_path(task_id: str, request: ExportToPathRequest)
         return create_success_response(
             data={"path": request.target_path, "size_bytes": size},
             message_code=MessageCode.OPERATION_SUCCESS,
+        )
+    except XlsxRowLimitError as e:
+        return error_json_response(
+            400,
+            MessageCode.XLSX_ROW_LIMIT_EXCEEDED,
+            str(e),
+            details=e.to_error_details({"task_id": task_id}),
         )
     except ValueError as e:
         return error_json_response(
@@ -1628,26 +1637,28 @@ def generate_download_file(task_id: str, format: str = "csv", target_path: Optio
             # 一步写到用户选定路径(单遍磁盘写,不产生缓存副本)
             result_file_path = target_path or task_utils.generate_file_path(task_id, format)
 
-            # 使用COPY命令基于持久表生成文件（流式处理，避免内存加载）。
-            # 路径按 SQL 单引号字符串字面量嵌入('→'' 转义):用户可选路径可含
-            # 空格/中文/引号;旧写法用双引号包路径在 DuckDB 里是标识符语法,纯属侥幸。
+            # 使用COPY命令基于持久表生成文件（流式处理，避免内存加载）；
+            # XLSX 走财务级 openpyxl 流式写出（保 DECIMAL 千分位与长编码文本，不降级为 DOUBLE）。
             escaped_path = str(result_file_path).replace("'", "''")
             if format == "csv":
                 copy_sql = f"COPY \"{table_name}\" TO '{escaped_path}' WITH (FORMAT CSV, HEADER true)"
             elif format == "parquet":
                 copy_sql = f"COPY \"{table_name}\" TO '{escaped_path}' WITH (FORMAT PARQUET)"
-            elif format == "json":
+            elif format in ("json", "xlsx"):
                 copy_sql = None
             else:
-                con.execute("LOAD excel")
-                copy_sql = (
-                    f"COPY \"{table_name}\" TO '{escaped_path}' "
-                    "WITH (FORMAT XLSX, HEADER true)"
-                )
+                copy_sql = None
 
             logger.info(f"Starting download file generation: {result_file_path}")
             if format == "json":
                 _copy_standard_json(con, table_name, result_file_path)
+            elif format == "xlsx":
+                export_table_to_financial_xlsx(
+                    con,
+                    table_name,
+                    result_file_path,
+                    sheet_name=table_name,
+                )
             else:
                 con.execute(copy_sql)
             logger.info(f"Download file generated successfully: {result_file_path}")

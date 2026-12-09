@@ -4,14 +4,26 @@
 
 import { apiClient, handleApiError, normalizeResponse } from './client';
 
+export interface ExcelSheetExportSpec {
+    sheet_name: string;
+    sql: string;
+    attach_databases?: { alias: string; connection_id: string }[];
+    quack_service_id?: string;
+    doris_native?: boolean;
+    /** false(默认)=移除页面最外层 LIMIT;true=保留或补 max_query_rows */
+    apply_row_limit?: boolean;
+}
+
 export interface QueryResultExportPayload {
     quack_service_id?: string;
     doris_native?: boolean;
-    sql: string;
-    format: 'parquet' | 'csv';
+    sql?: string;
+    format: 'parquet' | 'csv' | 'xlsx';
     attach_databases?: { alias: string; connection_id: string }[];
     /** false(默认)=移除页面最外层 LIMIT;true=保留或补 max_query_rows */
     apply_row_limit?: boolean;
+    sheet_name?: string;
+    sheets?: ExcelSheetExportSpec[];
 }
 
 export interface QueryResultExportResult {
@@ -19,6 +31,8 @@ export interface QueryResultExportResult {
     download_url: string;
     format: string;
     row_count_estimate?: number;
+    sheet_count?: number;
+    sheets?: Array<{ sheet_name: string; row_count: number }>;
 }
 
 export async function exportQueryResults(

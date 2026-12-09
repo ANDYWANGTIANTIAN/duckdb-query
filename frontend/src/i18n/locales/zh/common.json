@@ -366,7 +366,8 @@
       "csvDescription": "通用格式，可用 Excel 打开",
       "parquetDescription": "列式格式，适合分析工具",
       "jsonDescription": "结构化格式，适合程序处理",
-      "xlsxDescription": "电子表格格式，最多 1,048,575 行",
+      "xlsxDescription": "电子表格格式，最多 1,048,575 行（保留财务精度与编码文本）",
+      "xlsxLimitExceededHint": "当前结果超 1,048,576 行工作表上限，Excel 已禁用，请改存 CSV 或 Parquet",
       "download": "下载",
       "success": "下载成功",
       "failed": "下载失败: {{message}}"
@@ -574,13 +575,19 @@
         "availableColumns": "可用列",
         "noColumns": "未找到列"
       },
-      "exportExcel": "导出 Excel",
+      "exportExcel": "导出 Excel（当前表格）",
+      "exportExcelServerFull": "导出 Excel（财务格式·全量）",
+      "exportExcelServerLimited": "导出 Excel（财务格式·限制行数）",
+      "exportExcelMultiSheet": "导出全部结果页为多 Sheet Excel（{{count}} 页）",
+      "exportExcelFailed": "Excel 导出失败",
+      "exportExcelNoMultiSheetTabs": "没有可导出的查询结果标签页",
+      "xlsxRowLimitExceeded": "单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出",
       "exportNoSql": "无 SQL 可导出",
       "exportParquetFailed": "Parquet 导出失败",
       "exportParquetServer": "导出 Parquet（服务端）",
       "exportParquetServerFull": "导出 Parquet（服务端·全量）",
       "exportParquetServerLimited": "导出 Parquet（服务端·限制行数）",
-      "exportHint": "CSV / Excel / JSON 导出表格当前已加载的 {{rows}} 行（受查询行数上限截断，可能不是完整结果）；完整结果请用「Parquet（服务端）」或异步任务下载"
+      "exportHint": "CSV / Excel（当前表格）/ JSON 仅导出网格当前已加载的 {{rows}} 行；完整结果及千分位/长编码文本保真请用「财务格式·服务端」、「Parquet（服务端）」或异步任务下载"
     },
     "filter": {
       "title": "筛选条件",

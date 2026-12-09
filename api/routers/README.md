@@ -21,6 +21,7 @@
 | `join_query.py` | `/api/query`（JOIN）、`/api/save_query_to_duckdb` | JOIN 工作台、`saveQueryToDuckDB` |
 | `pivot_query.py` | `/api/pivot-query/*` | `pivotQueryApi.ts` |
 | `set_operations.py` | `/api/set-operations/*`（`with_duckdb_connection`） | `setOperationsApi.ts` |
+| `query_export.py` | `/api/query-results/export/*`（Parquet / CSV / 财务多 Sheet XLSX） | `queryExportApi.ts` |
 | `query_cancel.py` | `/api/query/cancel/{id}` | `cancelSyncQuery` |
 | `query_sql_utils.py` | （无路由，共享 SQL 工具） | — |
 

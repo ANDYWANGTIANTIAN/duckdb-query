@@ -300,41 +300,62 @@ class TestAsyncQueryMemoryOptimization:
         assert "file_path" in mock_task.result_info
         assert mock_task.result_info["file_format"] == format
 
-    @pytest.mark.parametrize(
-        ("format", "expected_copy_fragment"),
-        [
-            ("json", "FORMAT JSON, ARRAY true"),
-            ("xlsx", "FORMAT XLSX, HEADER true"),
-        ],
-    )
     @patch("core.database.duckdb_pool.get_connection_pool")
     @patch("routers.async_tasks.task_manager")
     def test_generate_download_file_supports_structured_formats(
         self,
         mock_task_manager,
         mock_get_pool,
-        format,
-        expected_copy_fragment,
         monkeypatch,
     ):
-        """2026-07-29: async JSON/XLSX exports must use their DuckDB COPY formats."""
-        task_id = f"test_{format}"
-        mock_task_manager.get_task.return_value = make_async_task(task_id)
+        """2026-07-29 + Phase 4: JSON uses DuckDB COPY and XLSX uses openpyxl financial exporter."""
+        task_id = "test_json"
+        mock_task = make_async_task(task_id)
+        mock_task_manager.get_task.return_value = mock_task
         mock_con = setup_mock_duckdb_connection(mock_get_pool)
         mock_con.execute.return_value.fetchone.return_value = [2]
-        if format == "json":
-            monkeypatch.setattr(
-                "routers.async_tasks._normalize_non_finite_json",
-                lambda _source, _target: None,
-            )
+        monkeypatch.setattr(
+            "routers.async_tasks._normalize_non_finite_json",
+            lambda _source, _target: None,
+        )
 
-        target = os.path.join(self.temp_dir, f"result.{format}")
-        generate_download_file(task_id, format, target_path=target)
+        json_target = os.path.join(self.temp_dir, "result.json")
+        generate_download_file(task_id, "json", target_path=json_target)
 
         copy_sql = next(
             str(call) for call in mock_con.execute.call_args_list if "COPY" in str(call)
         )
-        assert expected_copy_fragment in copy_sql
+        assert "FORMAT JSON, ARRAY true" in copy_sql
+
+        # XLSX routes through openpyxl exporter (not DuckDB LOAD excel / COPY FORMAT XLSX)
+        xlsx_task_id = "test_xlsx"
+        xlsx_task = make_async_task(xlsx_task_id)
+        mock_task_manager.get_task.return_value = xlsx_task
+        xlsx_mock_con = setup_mock_duckdb_connection(mock_get_pool)
+        xlsx_mock_con.execute.return_value.fetchone.return_value = [2]
+        captured = {}
+
+        def _fake_financial_export(con, table_name, result_file_path, *, sheet_name=None):
+            captured["args"] = (con, table_name, result_file_path, sheet_name)
+            return 2
+
+        monkeypatch.setattr(
+            "routers.async_tasks.export_table_to_financial_xlsx",
+            _fake_financial_export,
+        )
+
+        xlsx_target = os.path.join(self.temp_dir, "result.xlsx")
+        generate_download_file(xlsx_task_id, "xlsx", target_path=xlsx_target)
+
+        assert captured["args"] == (
+            xlsx_mock_con,
+            f"async_result_{xlsx_task_id}",
+            xlsx_target,
+            f"async_result_{xlsx_task_id}",
+        )
+        assert not any(
+            "FORMAT XLSX" in str(call) for call in xlsx_mock_con.execute.call_args_list
+        )
 
     @patch("core.database.duckdb_pool.get_connection_pool")
     @patch("routers.async_tasks.task_manager")

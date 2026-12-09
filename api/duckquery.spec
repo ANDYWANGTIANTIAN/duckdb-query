@@ -32,6 +32,7 @@ a = Analysis(
         'pydantic.deprecated.class_validators', 'pydantic.deprecated.config', 'pydantic_core',
         'cryptography', 'cryptography.hazmat.primitives.ciphers.algorithms',
         'psycopg2', 'multipart', 'psutil', 'python_calamine',
+        'openpyxl', 'openpyxl.cell._writer', 'core.data.financial_excel_export',
     ],
     hookspath=[], hooksconfig={}, runtime_hooks=[],
     # 体积优化排除项(v1.2.1 起 pandas/numpy/pyarrow 已整体退出 requirements,

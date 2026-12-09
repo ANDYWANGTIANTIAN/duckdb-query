@@ -187,8 +187,8 @@ Doris JOIN 类型检查、透视、集合操作、数据探索和 AI 问数通�
 | POST | `/api/async-tasks` | 对象 | `submitAsyncQuery`（`task_id`；可 `attach_databases` 或由 `datasource` 推导）；`apply_row_limit`（默认 `false`）为最终行数选择：`false`＝移除查询页面最外层 `LIMIT` 后全量执行（子查询 `LIMIT` 保留），`true`＝保留已有最外层 `LIMIT`，没有时补默认 `max_query_rows`（默认值不是硬上限）；判定走 sqlglot AST，禁止按 LIMIT 数值猜来源；`overwrite=false` 在 staging 发布事务内再次强制，竞态出现同名表时拒绝替换；retry 保留原任务选择；400 空 SQL / attach 校验 |
 | POST | `/api/async-tasks/{id}/cancel` | 对象 | `cancelAsyncTask`；404 任务不存在；400 `TASK_CANCEL_NOT_ALLOWED` |
 | POST | `/api/async-tasks/{id}/retry` | 对象 | `retryAsyncTask`；404 / 400 缺 SQL |
-| GET / POST | `/api/async-tasks/{id}/download` | **blob** 或 JSON 错误体 | `getAsyncDownloadUrl`（query / body：`format=csv\|parquet\|json\|xlsx`）；JSON 为标准数组；XLSX 含表头且最多 1,048,575 条数据；400 格式或 XLSX 行数超限；404 文件 |
-| POST | `/api/async-tasks/{id}/export-to-path` | `path`, `size_bytes` | `exportAsyncResultToPath`（体：`format=csv\|parquet\|json\|xlsx`, `target_path`）；**桌面模式专用**——后端直写用户经原生存盘对话框选定的本地路径；非桌面（未设 `ALLOW_ARBITRARY_LOCAL_PATHS=1`）403，浏览器场景继续用 GET `/download` 流式；400 路径、格式或 XLSX 行数超限 |
+| GET / POST | `/api/async-tasks/{id}/download` | **blob** 或 JSON 错误体 | `getAsyncDownloadUrl`（query / body：`format=csv\|parquet\|json\|xlsx`）；JSON 为标准数组；XLSX 走服务端 `openpyxl` 财务导出（保留 `DECIMAL` 千分位与前导零/长编码文本，单 Sheet 含表头最多 1,048,575 条数据；超限返回 400 `XLSX_ROW_LIMIT_EXCEEDED` 并携带 `details.recommended_formats=["csv","parquet"]`）；400 格式或 XLSX 行数超限；404 文件 |
+| POST | `/api/async-tasks/{id}/export-to-path` | `path`, `size_bytes` | `exportAsyncResultToPath`（体：`format=csv\|parquet\|json\|xlsx`, `target_path`）；**桌面模式专用**——后端直写用户经原生存盘对话框选定的本地路径；非桌面（未设 `ALLOW_ARBITRARY_LOCAL_PATHS=1`）403，浏览器场景继续用 GET `/download` 流式；XLSX 同上走财务导出并校验 1,048,575 行上限；400 路径、格式或 XLSX 行数超限 |
 | GET | `/api/errors/statistics` | 对象 | `getErrorStatistics` |
 | POST | `/api/errors/clear` | 对象 | `clearOldErrors`（query: `days`） |
 
@@ -231,11 +231,11 @@ Doris JOIN 类型检查、透视、集合操作、数据探索和 AI 问数通�
 
 | 方法 | 路径 | 成功体 | `data` 要点 | 前端入口 |
 |------|------|--------|-------------|----------|
-| GET | `/api/duckdb/extensions` | **列表** | `items[]`: `name`（稳定 UI/API 名）、`load_name`、`artifact_name`、`category`、`description`、`description_en`、`usage?`、`installed`、`loaded`、`extension_version?`、`installed_from?`、`bundled`、`installable`；安装/加载状态以 `duckdb_extensions()` 为准，`bundled` 不覆盖真实状态 | `listDuckDBExtensions` |
+| GET | `/api/duckdb/extensions` | **列表** | `items[]`: `name`（稳定 UI/API 名）、`load_name`、`artifact_name`、`category`、`description`、`description_en`、`usage?`、`installed`、`loaded`、`extension_version?`、`installed_from?`、`bundled`、`installable`；安装/加载状态以 `duckdb_extensions()` 为准，`bundled` 不覆盖真实状态（桌面离线预置含 `excel` 与 `autocomplete`） | `listDuckDBExtensions` |
 | POST | `/api/duckdb/extensions/{name}/install` | 对象 | 后台安装；仅目录中 `installable=true` 的扩展可用；进行中请求幂等 | `installDuckDBExtension` |
 | GET | `/api/duckdb/extensions/install/{name}` | 对象 | `status=idle\|downloading\|verifying\|done\|error`、`progress`、`error?` | `getDuckDBExtensionInstallStatus` |
 
-扩展页隐藏已正确安装的内置扩展；若内置 artifact 缺失则显示并允许在线修复。`vss` 是可选 HNSW 索引加速，不是手写 `APPROX NEAREST` 的依赖。
+扩展页隐藏已正确安装的内置扩展；若内置 `excel` / `autocomplete` artifact 缺失则显示并允许在线修复。`vss` 是可选 HNSW 索引加速，不是手写 `APPROX NEAREST` 的依赖。
 
 ## 8.2 DuckDB storage 大版本升级（`storageUpgradeApi.ts`）
 
@@ -264,13 +264,13 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 
 | 方法 | 路径 | 成功 `data` | 前端 |
 |------|------|-------------|------|
-| POST | `/api/query-results/export` | `file_id`, `download_url`, `format`, `row_count_estimate?` | `exportQueryResults`；`apply_row_limit`（默认 `false`）语义与 `/api/async-tasks` 相同（`false` 移除最外层 `LIMIT`，`true` 保留已有最外层 `LIMIT`、没有则补默认 `max_query_rows`）；子查询 `LIMIT` 始终保留；联邦 COPY 写入本地候选文件，取消/超时删除候选文件并分别返回 499/504 |
-| GET | `/api/query-results/export/{file_id}/download` | 文件流 | `getQueryExportDownloadUrl` + 浏览器下载 |
+| POST | `/api/query-results/export` | `file_id`, `download_url`, `format`, `row_count_estimate?`, `sheet_count?`, `sheets?` | `exportQueryResults`；`apply_row_limit`（默认 `false`）语义与 `/api/async-tasks` 相同（`false` 移除最外层 `LIMIT`，`true` 保留已有最外层 `LIMIT`、没有则补默认 `max_query_rows`）；子查询 `LIMIT` 始终保留；支持 `format="parquet"\|"csv"\|"xlsx"`，当 `format="xlsx"` 时走服务端 `openpyxl` 财务导出（`DECIMAL` 千分位格式、前导零与 >15 位长数字编码强制 `@` 文本、自适应列宽、单工作表超 `1,048,575` 数据行前置返回 400 `XLSX_ROW_LIMIT_EXCEEDED` 并携带 `details.recommended_formats=["csv","parquet"]`），并可通过 `sheet_name` 或 `sheets[]` 导出多 Sheet 工作簿；联邦执行写入本地候选文件，取消/超时删除候选文件并分别返回 499/504 |
+| GET | `/api/query-results/export/{file_id}/download` | 文件流 | `getQueryExportDownloadUrl` + 浏览器下载（支持 `.parquet` / `.csv` / `.xlsx`） |
 | POST | `/api/query-results/export/{file_id}/save-to-path` | `path`, `size_bytes` | `saveQueryExportToPath`（体：`target_path`）；**桌面模式专用**（同 async export-to-path 门控，非桌面 403）；400 路径非法；404 文件不存在 |
 
-同步导出的 CSV 文件为带 BOM 的 UTF-8，便于 Excel 直接打开时识别中文。浏览器下载与桌面保存使用同一文件。
+同步导出的 CSV 文件为带 BOM 的 UTF-8，便于 Excel 直接打开时识别中文；财务 `.xlsx` 使用 `openpyxl` 流式生成（绝不将数值降级为 `DOUBLE`）。浏览器下载与桌面保存使用同一文件。
 
-请求：`{ sql, format: "parquet"|"csv", attach_databases? }`；支持 `X-Request-ID` 取消（499 `QUERY_CANCELLED`）。
+请求：`{ sql?, format: "parquet"|"csv"|"xlsx", sheet_name?, sheets?: [{ sheet_name, sql, attach_databases?, quack_service_id?, doris_native?, apply_row_limit? }], attach_databases?, apply_row_limit? }`；支持 `X-Request-ID` 取消（499 `QUERY_CANCELLED`）。
 
 **`setOperationsApi.ts` 已封装**：`generate`、`preview`、`validate`、`execute`、`simple-union`。
 

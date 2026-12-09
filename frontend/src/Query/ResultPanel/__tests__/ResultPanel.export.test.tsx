@@ -33,12 +33,30 @@ vi.mock('../hooks/useDataGridColumns', () => ({
   useDataGridColumns: () => ({ columns: [] }),
 }));
 
-// ResultToolbar 暴露导出按钮,便于触发 onExportParquet
+// ResultToolbar 暴露导出按钮,便于触发 Parquet / 财务 Excel / 多 Sheet 导出
 vi.mock('../ResultToolbar', () => ({
-  ResultToolbar: ({ onExportParquet }: { onExportParquet?: () => void }) => (
-    <button data-testid="export-parquet" onClick={() => onExportParquet?.()}>
-      export
-    </button>
+  ResultToolbar: ({
+    onExportParquet,
+    onExportExcelServer,
+    onExportMultiSheetExcel,
+  }: {
+    onExportParquet?: (applyRowLimit: boolean) => void;
+    onExportExcelServer?: (applyRowLimit: boolean) => void;
+    onExportMultiSheetExcel?: () => void;
+  }) => (
+    <div>
+      <button data-testid="export-parquet" onClick={() => onExportParquet?.(false)}>
+        export
+      </button>
+      <button data-testid="export-excel-server" onClick={() => onExportExcelServer?.(false)}>
+        export-xlsx
+      </button>
+      {onExportMultiSheetExcel && (
+        <button data-testid="export-excel-multisheet" onClick={() => onExportMultiSheetExcel()}>
+          export-multisheet
+        </button>
+      )}
+    </div>
   ),
 }));
 
@@ -55,6 +73,7 @@ vi.mock('@/api', async (importOriginal) => {
   return { ...actual, exportQueryResults: exportMock };
 });
 
+import { toast } from 'sonner';
 import { ResultPanel } from '../ResultPanel';
 
 function Wrap({ children }: { children: React.ReactNode }) {
@@ -115,6 +134,124 @@ describe('ResultPanel 联邦导出', () => {
     expect(exportMock).toHaveBeenCalledWith(
       expect.objectContaining({ sql, format: 'parquet', attach_databases: undefined })
     );
+  });
+
+  it('服务端导出财务 Excel 携带 format=xlsx 与 sheet_name', async () => {
+    exportMock.mockResolvedValue({
+      file_id: 'f-xlsx',
+      download_url: '/api/query-results/export/f-xlsx/download',
+      format: 'xlsx',
+      sheet_count: 1,
+    });
+    const sql = 'SELECT 科目编码, 借方金额 FROM trial_balance';
+    render(
+      <Wrap>
+        <ResultPanel
+          data={[{ 科目编码: '001001', 借方金额: '1234.50' }]}
+          currentSQL={`${sql} LIMIT 100`}
+          currentBaseSQL={sql}
+          singleResultSlotLabel="试算平衡表"
+          source={{ type: 'duckdb', sql, attachDatabases: [] } as never}
+        />
+      </Wrap>
+    );
+
+    fireEvent.click(screen.getByTestId('export-excel-server'));
+
+    await waitFor(() => expect(exportMock).toHaveBeenCalledTimes(1));
+    expect(exportMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sql,
+        format: 'xlsx',
+        sheet_name: '试算平衡表',
+        apply_row_limit: false,
+      })
+    );
+  });
+
+  it('多结果页支持一键导出多 Sheet 财务 Excel 工作簿', async () => {
+    exportMock.mockResolvedValue({
+      file_id: 'f-multi-xlsx',
+      download_url: '/api/query-results/export/f-multi-xlsx/download',
+      format: 'xlsx',
+      sheet_count: 2,
+    });
+    const tabs = [
+      {
+        id: 't1',
+        label: '科目汇总',
+        query: {
+          sql: 'SELECT 1 LIMIT 10',
+          baseSql: 'SELECT * FROM trial_balance',
+          source: { type: 'duckdb', sql: 'SELECT * FROM trial_balance' },
+        },
+        result: { data: [{ a: 1 }], columns: ['a'], loading: false, error: null },
+      },
+      {
+        id: 't2',
+        label: '银行流水',
+        query: {
+          sql: 'SELECT * FROM bank_flow',
+          baseSql: 'SELECT * FROM bank_flow',
+          source: {
+            type: 'federated',
+            sql: 'SELECT * FROM pg.bank_flow',
+            attachDatabases: [{ alias: 'pg', connectionId: 'pg_conn' }],
+          },
+        },
+        result: { data: [{ b: 2 }], columns: ['b'], loading: false, error: null },
+      },
+    ];
+
+    render(
+      <Wrap>
+        <ResultPanel
+          data={null}
+          retainQueryResults
+          resultTabs={tabs as never}
+          activeResultTabId="t1"
+        />
+      </Wrap>
+    );
+
+    fireEvent.click(screen.getByTestId('export-excel-multisheet'));
+
+    await waitFor(() => expect(exportMock).toHaveBeenCalledTimes(1));
+    expect(exportMock).toHaveBeenCalledWith({
+      format: 'xlsx',
+      sheets: [
+        expect.objectContaining({
+          sheet_name: '科目汇总',
+          sql: 'SELECT * FROM trial_balance',
+          apply_row_limit: false,
+        }),
+        expect.objectContaining({
+          sheet_name: '银行流水',
+          sql: 'SELECT * FROM bank_flow',
+          attach_databases: [{ alias: 'pg', connection_id: 'pg_conn' }],
+          apply_row_limit: false,
+        }),
+      ],
+    });
+  });
+
+  it('XLSX 超 1048576 行时提示改用 CSV 或 Parquet', async () => {
+    exportMock.mockRejectedValue(
+      Object.assign(new Error('limit exceeded'), { code: 'XLSX_ROW_LIMIT_EXCEEDED' })
+    );
+    const sql = 'SELECT * FROM big_gl';
+    render(
+      <Wrap>
+        <ResultPanel data={[{ id: 1 }]} currentSQL={sql} source={{ type: 'duckdb', sql } as never} />
+      </Wrap>
+    );
+
+    fireEvent.click(screen.getByTestId('export-excel-server'));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalled());
+    const message = vi.mocked(toast.error).mock.calls[0][0] as string;
+    expect(message).toContain('CSV');
+    expect(message).toContain('Parquet');
   });
 });
 

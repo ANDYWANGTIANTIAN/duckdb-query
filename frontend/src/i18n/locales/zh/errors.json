@@ -85,6 +85,7 @@
   "EXCEL_SHEETS_INSPECTED": "Excel 表格检查成功",
   "EXCEL_SHEETS_IMPORTED": "Excel 表格导入成功",
   "EXCEL_IMPORT_FAILED": "Excel 导入失败",
+  "XLSX_ROW_LIMIT_EXCEEDED": "单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出",
   "PASTE_DATA_SUCCESS": "粘贴数据成功",
   "PASTE_DATA_FAILED": "粘贴数据失败",
   "FAVORITES_RETRIEVED": "获取收藏列表成功",

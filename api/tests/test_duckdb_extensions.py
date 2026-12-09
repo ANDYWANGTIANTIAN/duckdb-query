@@ -38,6 +38,7 @@ class TestDefaultExtensionConfiguration:
         # 验证默认扩展列表
         expected_extensions = [
             "excel",
+            "autocomplete",
             "json",
             "parquet",
             "httpfs",
@@ -45,8 +46,10 @@ class TestDefaultExtensionConfiguration:
             "postgres",
         ]
         assert config.duckdb_extensions == expected_extensions
-        
-        # 验证联邦查询扩展存在
+
+        # 验证离线与联邦查询扩展存在
+        assert "excel" in config.duckdb_extensions
+        assert "autocomplete" in config.duckdb_extensions
         assert "mysql" in config.duckdb_extensions
         assert "postgres" in config.duckdb_extensions
 
@@ -379,10 +382,10 @@ class TestListExtensions:
         items = body["data"]["items"]
         names = {item["name"] for item in items}
 
-        # 精选目录中的条目应存在
+        # 精选目录中的条目应存在（含桌面离线预置的 excel 与 autocomplete）
         assert "sqlite_scanner" in names
+        assert "autocomplete" in names
         # 目录不应混入未在精选清单中的扩展（即便 DuckDB 本身认识它们）
-        assert "autocomplete" not in names
         assert "ui" not in names
         assert "tpch" not in names
 
@@ -396,6 +399,12 @@ class TestListExtensions:
         assert excel_item["description"]
         assert excel_item["description_en"]
 
+        autocomplete_item = next(item for item in items if item["name"] == "autocomplete")
+        assert autocomplete_item["bundled"] is True
+        assert autocomplete_item["category"] == "capability"
+        assert autocomplete_item["artifact_name"] == "autocomplete"
+        assert autocomplete_item["installable"] is True
+
         sqlite_item = next(item for item in items if item["name"] == "sqlite_scanner")
         assert sqlite_item["bundled"] is False
         assert sqlite_item["installable"] is True
@@ -404,6 +413,22 @@ class TestListExtensions:
         mysql_item = next(item for item in items if item["name"] == "mysql")
         assert mysql_item["load_name"] == "mysql"
         assert mysql_item["artifact_name"] == "mysql_scanner"
+
+    def test_fetch_script_prebundles_excel_and_autocomplete(self):
+        import ast
+        from pathlib import Path
+
+        script_path = Path(__file__).parents[1] / "scripts" / "fetch_duckdb_extensions.py"
+        tree = ast.parse(script_path.read_text(encoding="utf-8"))
+        constants = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_name = node.targets[0].id
+                if target_name in ("EXTS", "FULL_EXTS"):
+                    constants[target_name] = ast.literal_eval(node.value)
+
+        assert set(constants["EXTS"]) >= {"excel", "autocomplete"}
+        assert set(constants["FULL_EXTS"]) >= {"excel", "autocomplete"}
 
 
 class TestInstallValidation:
