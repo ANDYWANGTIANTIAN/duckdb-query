@@ -1,53 +1,43 @@
 # CPA Workbench Customization Guidelines (二开专属规范)
 
-本分支基于 `Chenkeliang/duckdb-query` 进行二次开发，目标受众为**内网/离线环境下的注册会计师（CPA）**，核心目标是提供 **VS Code 级 SQL 编辑体验** 与 **零失真财务 Excel 读写能力**。
+本分支（`cpa-workbench`）基于 `Chenkeliang/duckdb-query`（v2.3.0）进行二次开发，目标受众为**内网/离线环境下的注册会计师（CPA）**，核心目标是提供 **VS Code 级 SQL 编辑体验** 与 **零失真财务 Excel 读写能力**。
+
+> **改造状态（2026-12-09）**：原规划的四阶段改造（Phase 1–4）已全部落地并合入本分支。后续所有迭代必须坚守下方架构红线，不得引入回退。
 
 ## 1. 强制约束与架构红线 (Hard Constraints)
 
 ### 继承原仓规范
-- 严格遵守原仓技术栈：React 18 + Vite + TypeScript + Tailwind v4 + shadcn/ui（严禁引入 MUI 或其他重型 UI 库）。
+- 严格遵守原仓技术栈：React 18 + Vite 7 + TypeScript 5.9 + Tailwind v4 + shadcn/ui（严禁引入 MUI 或其他重型 UI 库）。
 - 保持亮/暗双主题 CSS 变量联动及中英文 i18n 完整。
 - 任何后端路由新增或变更，必须同步更新 `docs/API_CONTRACT_FE_BE.md` 并经 `frontend/src/api/index.ts` 统一导出。
 
 ### 编辑器与离线安全红线
-- **作用域隔离**：仅将主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 从 CodeMirror 6 替换为 Monaco Editor；只读 SQL 预览组件（如 `SQLHighlight.tsx`）保持轻量，不引入 Monaco。
-- **100% 本地离线**：Monaco Editor 的所有静态资源与 Web Worker 必须由 Vite 本地打包，**严禁引用任何外部 CDN**，确保审计现场完全断网可用。
-- **原生方言与补全**：词法高亮基于 DuckDB 2.0 关键字（参考现有 `sqlDialect.ts`）编写轻量 Monarch 规则，禁止引入过时的 `monaco-sql-languages`；补全必须桥接后端 DuckDB 原生 `sql_auto_complete()`，而非前端正则硬编码。
+- **作用域隔离**：仅主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 使用 Monaco Editor；只读 SQL 预览组件（如 `frontend/src/components/SQLHighlight.tsx`）保持轻量 CodeMirror 6，**严禁引入 Monaco**。
+- **100% 本地离线**：Monaco Editor 的所有静态资源与 Web Worker 必须由 Vite 本地 `?worker` 打包，**严禁引用任何外部 CDN**（`cdn.jsdelivr.net` / `unpkg.com` / `cdnjs.cloudflare.com` / `monaco-editor/min/vs`），确保审计现场完全断网可用；Tauri CSP 需保留 `worker-src 'self' blob:`。
+- **原生方言与补全**：词法高亮使用 `monacoDuckDBLanguage.ts` 中的轻量 DuckDB 2.0 Monarch 规则，禁止引入过时的 `monaco-sql-languages`；补全必须桥接后端 DuckDB 原生 `sql_auto_complete()`（`POST /api/duckdb/autocomplete`），而非前端正则硬编码。
 
 ### CPA 财务数据防失真红线
-- **导入**：严禁金额列被推断为 `DOUBLE`（仅允许 `DECIMAL` / `BIGINT`）；科目编码、凭证号、银行账号、证件号等必须强制保留前导零与文本类型（`VARCHAR`）。
-- **导出**：防范 DuckDB 原生导出将数值隐式降级为 `DOUBLE` 导致的 15 位以上长编码科学计数法截断；导出超过 1,048,576 行时必须前置拦截并引导改存 CSV/Parquet。
+- **导入**：经 `api/core/data/ingestion_precision.py` 管控——严禁金额列被推断为 `DOUBLE`（仅允许 `DECIMAL` / `BIGINT`）；科目编码、凭证号、发票号、银行账号、税号、证件号等标识列及长数字串必须强制保留前导零与文本类型（`VARCHAR`）。
+- **导出**：经 `api/core/data/financial_excel_export.py`（`openpyxl` 流式写入）管控——严禁依赖 DuckDB 原生 `COPY ... FORMAT XLSX` 导致数值隐式降级为 `DOUBLE` 或 15 位以上长编码科学计数法截断；单表超过 1,048,576 行（1,048,575 数据行 + 1 表头行）时必须前置拦截（`XlsxRowLimitError`）并引导改存 CSV/Parquet。
+
+### 离线扩展与发布配置红线
+- 桌面端默认预置 `excel` 与 `autocomplete` 扩展（`--full` 额外包含 `httpfs`、`mysql_scanner`、`postgres_scanner`、`oracle_scanner`），启动阶段仅 `LOAD` 不联网 `INSTALL`。
+- Tauri updater 指向本 fork（`ANDYWANGTIANTIAN/duckdb-query`）及对应公钥；CI 在未配置签名私钥时自动关闭 `createUpdaterArtifacts`。
+
+## 2. 已落地能力基线（CPA Workbench 架构现状）
+
+| 能力域 | 核心实现位置 | 关键特性 |
+|--------|--------------|----------|
+| **DuckDB 原生补全接口** | `api/routers/sql_autocomplete.py`、`api/core/services/sql_autocomplete_service.py` | 只读 `POST /api/duckdb/autocomplete`，安全调用 DuckDB 内置 `sql_auto_complete(?)` 并结合目录元数据返回候选项 |
+| **离线 Monaco 主编辑器** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步、Parser/Binder 错误坐标映射 `setModelMarkers` 红色波浪线 |
+| **补全联调与 VS Code 交互** | `frontend/src/Query/SQLQuery/{monacoDuckDBCompletion.ts,monacoDuckDBFormatter.ts,sqlStatementAtCursor.ts}`、`frontend/src/api/queryApi.ts` | 防抖对接后端补全并融合本地表/列元数据；`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F`（`sql-formatter`）格式化、多光标编辑 |
+| **财务级 Excel 导出与离线打包** | `api/core/data/financial_excel_export.py`、`api/routers/query_export.py`、`api/routers/async_tasks.py`、`scripts/build-windows-offline.ps1`、`api/scripts/frozen_smoke.py` | `openpyxl` 流式导出（千分位金额、>15 位长编码/标识列强制 `@` 文本、CJK 自适应列宽、1,048,576 行前置拦截、多 Sheet 导出）；Windows x64 断网 NSIS 一键打包与冒烟验证 |
 
 ---
 
-## 2. 分阶段改造路线图 (Phased Roadmap)
+# DuckQuery 项目 AGENT 规则（v4.1 · CPA Workbench）
 
-> **Orchestrator 执行准则**：除非用户明确指定，每次会话**仅执行当前要求的单个阶段**，禁止跨阶段顺手修改无关模块。每个阶段动手前必须先输出 **Implementation Plan** 待用户确认，完成后必须运行对应测试基线并汇报结果。
-
-### Phase 1: 后端 DuckDB 原生补全接口（纯后端）
-- 在 `api/routers/` 新增只读补全接口，在当前会话中安全调用 DuckDB 内置 `SELECT * FROM sql_auto_complete(?)`。
-- 同步更新 `docs/API_CONTRACT_FE_BE.md`。
-- 验收标准：补齐 `pytest` 单元测试，`pytest` 与 `pylint`（10/10）全部通过。
-
-### Phase 2: 主编辑器替换为离线 Monaco Editor（纯前端）
-- 将 `SQLEditor.tsx` 替换为本地离线打包的 Monaco Editor，确保 Vite 开发态与构建态 Web Worker 均无外网请求。
-- 实现 DuckDB 2.0 Monarch 词法高亮、亮/暗主题同步、以及后端 Parser/Binder 错误坐标到 `setModelMarkers` 红色波浪线的映射。
-- 验收标准：`vitest`、TypeScript 类型检查（`tsc`）与构建通过，原有执行/历史/状态流转无回归。
-
-### Phase 3: 补全联调与 VS Code 交互对齐（前后端联调）
-- 在前端注册 `monaco.languages.registerCompletionItemProvider`，对接 Phase 1 后端接口（增加 100ms 左右防抖），并结合本地表元数据展示列类型。
-- 配齐 VS Code 高频快捷键：`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F` SQL 格式化（保留/接入 `sql-formatter`）、多光标编辑。
-- 验收标准：联调防抖无卡顿，CTE/表别名/DuckDB 内置函数均可精准补全。
-
-### Phase 4: 财务级 Excel 导出增强与桌面离线打包
-- 在 Python 后端基于 `openpyxl` 增强 `.xlsx` 导出：支持千分位金额格式、长数字编码强制文本格式、自适应列宽、单表超 100 万行预警，以及多 Sheet 导出能力。
-- 核对 DuckDB 离线扩展（`excel` / `autocomplete`）加载路径，完成 Tauri 2 + PyInstaller Windows 离线打包并在断网环境下通过脱敏审计样本全量验证。
-
----
-
-# DuckQuery 项目 AGENT 规则（v4.0）
-
-> **更新时间**：2026-07-09（v3.3 → v4.0：补齐桌面版 / MCP / AI / 图表四大块，消除重复，标注规范与现实的已知落差）  
+> **更新时间**：2026-12-09（v4.0 → v4.1：同步 CPA Workbench 四阶段改造落地现状、Monaco 离线编辑器架构、财务级 Excel 读写规范、DuckDB 2.0.0 GA 与 v2.3.0 路由清单）  
 > **适用范围**：全项目（前端、后端、MCP、测试、文档）  
 > **权威性**：本文件为唯一 AGENT 约束来源。  
 > **契约真相表**：`frontend/src/api/*` 在用路径、部署入口与字段语义见 [`docs/API_CONTRACT_FE_BE.md`](docs/API_CONTRACT_FE_BE.md)（与 §8 响应格式互补）。**改 API 时须先更新该表，再改后端与 `frontend/src/api/*`。**  
@@ -79,19 +69,21 @@
 | 形态 | 组成 | 入口 |
 |------|------|------|
 | **Docker / 服务器** | 前端(nginx) + 后端(uvicorn) 分离容器 | `api/main.py`；`./quick-start.sh` |
-| **桌面版（已发布 1.0.x）** | Tauri 2 壳 + PyInstaller 冻结后端 sidecar；带 GitHub Releases 自动更新 | `api/run.py`（sidecar：绑 127.0.0.1 随机端口，写 `runtime.json` 供壳与 MCP 发现）|
+| **桌面版（v2.3.0，支持全离线）** | Tauri 2 壳 + PyInstaller 冻结后端 sidecar；支持 Windows x64 断网 NSIS 安装包与 fork Releases 更新 | `api/run.py`（sidecar：绑 127.0.0.1 随机端口，写 `runtime.json` 供壳与 MCP 发现）|
 
 ### 技术栈
 
 | 层级 | 技术 | 版本要点 |
 |------|------|----------|
-| 前端框架 | React 18 + Vite 7 + TypeScript 5.9 | |
+| 前端框架 | React 18 + Vite 7 + TypeScript 5.9 | Node `>=24` |
 | UI 组件 | shadcn/ui + **Tailwind CSS v4** | v4 与 v3 语法有破坏性差异，写类名以 v4 为准 |
+| SQL 编辑器 | **Monaco Editor 0.58**（主编辑器，本地离线打包）+ **CodeMirror 6**（仅只读 `SQLHighlight.tsx`） | 见 §4.2.1；严禁外部 CDN |
 | 状态/数据 | TanStack Query 5.x + React Hooks | |
 | 表格/图表 | TanStack Table 8（DataGrid）+ ChartView（结果区图表、点击下钻） | |
-| 桌面壳 | Tauri 2.x（`@tauri-apps/api` ^2） | `frontend/src-tauri/` |
-| 后端框架 | FastAPI + Python（CI 3.11，本地 3.13） | |
-| 数据库 | DuckDB v2.0.0 Preview（Python `1.6.0.dev379`）+ MySQL/PostgreSQL/SQLite/DuckDB 文件（联邦 ATTACH） | 新库 storage 固定 `v2.0.0`；旧库兼容读取但不自动迁移 |
+| 桌面壳 | Tauri 2.x（`@tauri-apps/api` ^2.11） | `frontend/src-tauri/`（含 `tauri.offline.conf.json`） |
+| 后端框架 | FastAPI + Python（CI 3.11，本地 3.12/3.13） | |
+| 数据库 | **DuckDB 2.0.0 GA**（`duckdb==2.0.0`）+ MySQL/PostgreSQL/SQLite/Oracle/Doris（只读）/DuckDB 文件（联邦 ATTACH） | 新库 storage 固定 `v2.0.0`；旧库兼容读取但不自动迁移；离线预置 `excel` + `autocomplete` 扩展 |
+| 财务 Excel | 导入：`ingestion_precision.py` + `python-calamine`；导出：`openpyxl` 流式写入（`financial_excel_export.py`） | 禁 `DOUBLE` 推断、长编码强制文本、1,048,576 行前置拦截、多 Sheet 导出（见 §7.7） |
 | AI | OpenAI 兼容 LLM 接入；统一 **Agent Engine + 多 Profile**（`data_qa` / `generate_sql` / `repair_sql` / `explain_sql` / `suggest_chart`，`mode` 判别），端点 `POST /api/ai/agent/{stream,run}`。`data_qa` 工具集 `search_tables` / `describe_tables` / `inspect_table` / `run_query`，终止动作 `final`（必须绑定本轮执行过的只读 SELECT，否则 `ungrounded_final`）与 `refuse`（content-only、不过 grounding）；联邦别名经 SQL guard 授权，支持 `alias.schema.table` | `api/routers/ai.py` + `core/services/ai_{agent,profiles,agent_tools,sql_guard}.py`，密钥 Fernet 加密 |
 | MCP | 独立子包 `mcp/duckquery_mcp`（Python ≥3.10） | 见 §9 |
 | 国际化 | react-i18next（zh / en 全量） | |
@@ -105,7 +97,7 @@
 | 查询工作台 | `frontend/src/QueryWorkbenchPage.tsx` | 查询主页面 |
 | 后端（开发/服务器） | `api/main.py` | FastAPI 应用入口 |
 | 后端（桌面 sidecar） | `api/run.py` | PyInstaller 冻结入口：env 注入可写目录、随机端口、首行打印端口 |
-| 桌面壳 | `frontend/src-tauri/` | `tauri.conf.json`、`Cargo.toml`、capabilities |
+| 桌面壳 | `frontend/src-tauri/` | `tauri.conf.json`、`tauri.offline.conf.json`、`Cargo.toml`、capabilities |
 
 ---
 
@@ -116,41 +108,42 @@ duckdb-query/
 ├── api/                              # 后端 FastAPI
 │   ├── main.py / run.py              # 双入口（服务器 / 桌面 sidecar）
 │   ├── duckquery.spec                # PyInstaller 打包 spec
+│   ├── scripts/                      # 离线扩展拉取（fetch_duckdb_extensions.py）、冻结冒烟（frozen_smoke.py）
 │   ├── core/
-│   │   ├── common/                   # 通用（时区、配置、连接别名、异常处理器）
-│   │   ├── data/                     # 文件导入、Excel
+│   │   ├── common/                   # 通用（时区、配置、连接别名、标识符转义、错误定位、异常处理器）
+│   │   ├── data/                     # 文件导入、导入精度保护、财务级 openpyxl Excel 导出
 │   │   ├── database/                 # DuckDB 引擎、联邦 ATTACH/优化器、元数据管理
 │   │   ├── foundation/               # 基础设施（crypto_utils: Fernet，供 AI 密钥）
 │   │   ├── security/                 # encryption.py（Fernet 兼容读取路径）
-│   │   └── services/                 # 透视/集合 SQL 生成、表元数据、AI 配置、Agent Engine + Profiles
+│   │   └── services/                 # SQL 补全、透视/集合 SQL 生成、表元数据、AI 配置、Agent Engine + Profiles
 │   ├── middleware/                   # 中间件
-│   ├── routers/                      # 21 个路由（见下表）
+│   ├── routers/                      # 24 个路由模块（见下表）
 │   ├── models/                       # Pydantic 模型
 │   ├── services/                     # 顶层服务（datasource_aggregator 等，≠ core/services）
 │   ├── utils/                        # response_helpers、safe_filename、encryption_utils
 │   └── tests/
 ├── frontend/
 │   ├── src/
-│   │   ├── api/                      # TS API 模块 ⭐（barrel: index.ts，见 §4.2 落差）
+│   │   ├── api/                      # TS API 模块 ⭐（barrel: index.ts）
 │   │   ├── hooks/                    # 共享 Hooks（TanStack Query）⭐
-│   │   ├── utils/                    # cacheInvalidation、sqlUtils、sqlLiteral ⭐
-│   │   ├── Query/                    # SQLQuery / JoinQuery / PivotTable / SetOperations /
+│   │   ├── utils/                    # cacheInvalidation、sqlUtils、sqlLiteral、sqlFormatter ⭐
+│   │   ├── Query/                    # SQLQuery（Monaco 离线主编辑器）/ JoinQuery / PivotTable / SetOperations /
 │   │   │                             # ResultPanel / DataGrid / Charts / DataSourcePanel /
 │   │   │                             # AsyncTasks / QueryTabs
 │   │   ├── DataSource/  Settings/  Extensions/  Layout/  components/ui/  i18n/
 │   │   └── styles/tailwind.css
-│   └── src-tauri/                    # Tauri 2 壳（binaries/ 放 PyInstaller sidecar）
+│   └── src-tauri/                    # Tauri 2 壳（binaries/ 放 PyInstaller sidecar；含 tauri.offline.conf.json）
 ├── mcp/                              # MCP Server 独立子包（见 §9）
 │   └── duckquery_mcp/{server,client,config,safety}.py + tools/*
 ├── lint-rules/                       # 自定义 eslint + pylint 插件（含测试）
 ├── config/                           # app-config.example.jsonc
-├── scripts/                          # 辅助脚本（数据生成、检查）
+├── scripts/                          # 辅助脚本（含 build-windows-offline.ps1、数据生成、检查）
 ├── docs/                             # 索引见 docs/README.md（guide/specs/history 分区）
-├── .github/                          # CI、PULL_REQUEST_TEMPLATE.md（大写）
+├── .github/                          # CI（test/lint/release 等）、PULL_REQUEST_TEMPLATE.md（大写）
 └── docker-compose.yml / quick-start.sh
 ```
 
-**api/routers/ 全量（21）**：`ai`、`async_tasks`、`chunked_upload`、`config_api`、`database_tables`、`datasources`、`duckdb_extensions`、`duckdb_query`、`file_ingestion`、`join_query`、`paste_data`、`pivot_query`、`query_cancel`、`query_export`、`query_sql_utils`、`server_files`、`set_operations`、`settings`、`sql_favorites`、`system_control`、`url_reader`。
+**api/routers/ 全量（24）**：`ai`、`async_tasks`、`chunked_upload`、`column_analysis`、`config_api`、`database_tables`、`datasources`、`duckdb_extensions`、`duckdb_query`、`file_ingestion`、`join_query`、`paste_data`、`pivot_query`、`quack`、`query_cancel`、`query_export`、`query_sql_utils`、`server_files`、`set_operations`、`settings`、`sql_autocomplete`、`sql_favorites`、`system_control`、`url_reader`。
 
 **关键文件索引（精选）**
 
@@ -161,14 +154,22 @@ duckdb-query/
 | `frontend/src/api/aiApi.ts` / `extensionsApi.ts` / `queryExportApi.ts` / `engineCompatApi.ts` | AI / 扩展 / 结果导出 / 引擎兼容 API 模块（已入 barrel） |
 | `frontend/src/utils/cacheInvalidation.ts` | 缓存失效工具（§4.5） |
 | `frontend/src/utils/sqlLiteral.ts` | SQL 字符串字面量转义（`sqlStringLiteral`），**禁止再手写 replace** |
-| `frontend/src/Query/SQLQuery/sqlDialect.ts` | **唯一** DuckDB 方言入口（勿用 `StandardSQL.spec.keywords`） |
-| `frontend/src/components/SQLHighlight.tsx` | 只读 SQL 高亮 |
+| `frontend/src/Query/SQLQuery/monacoSetup.ts` | **本地离线 Monaco Editor 唯一初始化入口**（`editor.worker?worker`、语言/补全/格式化/主题注册） |
+| `frontend/src/Query/SQLQuery/monacoDuckDB{Language,Theme,Completion,Formatter}.ts` + `monacoDiagnostics.ts` + `sqlStatementAtCursor.ts` | DuckDB 2.0 Monarch 词法高亮、亮/暗主题、原生补全联调、DataGrip 风格格式化、诊断波浪线与光标语句提取 |
+| `frontend/src/Query/SQLQuery/sqlDialect.ts` | 只读预览 `SQLHighlight` 使用的 CodeMirror 6 DuckDB 方言入口 |
+| `frontend/src/components/SQLHighlight.tsx` | 轻量只读 SQL 高亮（CodeMirror 6，严禁引入 Monaco） |
+| `api/routers/sql_autocomplete.py` + `api/core/services/sql_autocomplete_service.py` | 只读 DuckDB 原生 `sql_auto_complete(?)` 补全接口与服务 |
+| `api/core/data/ingestion_precision.py` | 财务导入防失真（禁升 `DOUBLE`、标识列与长数字串强制 `VARCHAR` 保留前导零） |
+| `api/core/data/financial_excel_export.py` | CPA 财务级 `openpyxl` 流式 `.xlsx` 导出（千分位、长编码 `@` 文本、自适应列宽、1,048,576 行拦截、多 Sheet） |
+| `api/core/common/sql_identifiers.py` | `quote_identifier`：后端统一 SQL 标识符双引号转义 |
 | `api/utils/response_helpers.py` | 统一响应 + `error_json_response`（错误主路径） |
 | `api/utils/safe_filename.py` | `safe_filename_base`：用户可控文件名统一清洗（防穿越/注入） |
 | `api/utils/encryption_utils.py` | 连接密码 XOR v2 加密（本机 `secret.key`，见 §7.6） |
 | `api/core/common/timezone_utils.py` | 时区工具（§7.3） |
 | `api/core/common/connection_alias.py` | `resolve_attach_databases_for_async` 等联邦别名解析 |
 | `api/core/database/federated_optimizer.py` | 联邦下推优化器（半连接键下推、时间界建议） |
+| `api/scripts/fetch_duckdb_extensions.py` + `api/scripts/frozen_smoke.py` | 预下载离线 DuckDB 扩展（`excel`/`autocomplete`/`--full`）与冻结产物冒烟验证 |
+| `scripts/build-windows-offline.ps1` | Windows x64 全离线 NSIS 安装包一键构建与 CDN 零外链校验 |
 | `mcp/duckquery_mcp/safety.py` | `confirm_required` / `tool_allowed` / `is_write_sql`（§9） |
 | `.github/PULL_REQUEST_TEMPLATE.md` | PR 自检：契约 / lint / pytest（注意大写文件名） |
 
@@ -183,7 +184,7 @@ duckdb-query/
 
 ## 3. 运行、测试与打包
 
-统一使用**根 `.venv`**（本地 Python 3.13；CI 3.11）。
+统一使用**根 `.venv`**（CI Python 3.11；本地 3.12/3.13）。
 
 ### 后端
 ```bash
@@ -210,10 +211,23 @@ npm run build
 cd mcp && ../.venv/bin/python -m pytest tests -q
 ```
 
-### 桌面版打包（macOS 本机验证过的配方）
+### 桌面版打包
+
+#### Windows x64 全离线版（CPA 断网审计推荐配方）
+```powershell
+# 默认拉取 --full 扩展（excel/autocomplete/httpfs/mysql_scanner/postgres_scanner/oracle_scanner）
+# 依次执行：依赖同步 → 预下离线扩展 → PyInstaller + frozen_smoke.py 冒烟 → Vite 离线构建 + 零 CDN 扫描 → Tauri 2 离线 NSIS 打包
+.\scripts\build-windows-offline.ps1
+# 仅预置最小扩展（excel + autocomplete）：
+.\scripts\build-windows-offline.ps1 -MinimalExtensions
+```
+
+#### macOS 本机验证配方
 ```bash
 ../.venv/bin/pip install -r api/requirements.txt   # 打包前必须同步 venv(漂移曾致 calamine 漏装、.xls 全挂而冒烟全绿)
-cd api && ../.venv/bin/pyinstaller duckquery.spec --noconfirm --distpath dist --workpath build
+cd api && ../.venv/bin/python scripts/fetch_duckdb_extensions.py
+../.venv/bin/pyinstaller duckquery.spec --noconfirm --distpath dist --workpath build
+../.venv/bin/python scripts/frozen_smoke.py
 rm -rf frontend/src-tauri/binaries/duckquery-api \
   && cp -R api/dist/duckquery-api frontend/src-tauri/binaries/duckquery-api
 find frontend/src-tauri/binaries/duckquery-api \( -name '*.so' -o -name '*.dylib' \) \
@@ -222,7 +236,9 @@ codesign --force --timestamp=none --sign - frontend/src-tauri/binaries/duckquery
 cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdaterArtifacts":false}}'
 # 产物: frontend/src-tauri/target/release/bundle/macos/DuckQuery.app
 ```
-要点：sidecar 必须在 `tauri build` **之前** ad-hoc 签名（Tauri #11992：bundler 不签 externalBin，arm64 漏签直接 SIGKILL）；`createUpdaterArtifacts:false` 因 minisign 私钥仅在 CI。三平台正式发布走 `.github/workflows/release.yml`。
+要点：
+- macOS sidecar 必须在 `tauri build` **之前** ad-hoc 签名（Tauri #11992：bundler 不签 externalBin，arm64 漏签直接 SIGKILL）。
+- 三平台正式发布走 `.github/workflows/release.yml`（未配置 minisign 私钥时自动关闭 `createUpdaterArtifacts`）；CI 的 `test.yml` / `lint.yml` 已覆盖 `cpa-workbench` 分支并支持 `workflow_dispatch`。
 
 **改码 ≠ 生效**：桌面 App 是冻结二进制，改 `api/` 后必须重新打包；MCP 是常驻进程，改 `mcp/` 后必须重启/重连。验证行为前先核对进程启动时间与提交时间。
 
@@ -256,17 +272,18 @@ cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdater
 // ❌ import { getTables } from '@/api/tableApi';   ❌ fetch('/api/duckdb/tables')
 ```
 
-### 4.2.1 SQL 编辑器（CodeMirror 6）
+### 4.2.1 SQL 编辑器（主编辑器 Monaco Editor + 只读预览 CodeMirror 6）
 
-| 组件 | 路径 | 说明 |
-|------|------|------|
-| 可编辑 | `Query/SQLQuery/SQLEditor.tsx` | 工作台主 SQL 输入 |
-| 只读预览 | `components/SQLHighlight.tsx` | 历史、JOIN/透视/集合 SQL 预览 |
-| 方言 | `Query/SQLQuery/sqlDialect.ts` | **唯一** DuckDB 方言定义入口 |
-| 主题 | `sqlEditorTheme.ts` + `sqlHighlightStyles.ts` | 浅/深两套整包，`Compartment` 切换 |
+| 角色 | 组件 / 模块 | 引擎 | 说明 |
+|------|-------------|------|------|
+| 主 SQL 编辑器 | `Query/SQLQuery/SQLEditor.tsx` | **Monaco Editor 0.58**（离线） | 工作台主 SQL 输入，经 `monacoSetup.ts` 单例初始化，Vite `?worker` 打包 `editor.worker` |
+| 词法与主题 | `monacoDuckDBLanguage.ts` + `monacoDuckDBTheme.ts` | Monaco Monarch | DuckDB 2.0 轻量词法规则与亮/暗双主题同步（禁引 `monaco-sql-languages`） |
+| 补全与格式化 | `monacoDuckDBCompletion.ts` + `monacoDuckDBFormatter.ts` + `sqlStatementAtCursor.ts` | Monaco Provider | 防抖桥接 `POST /api/duckdb/autocomplete`（`sql_auto_complete()`）并结合本地元数据展示列类型；`Shift + Alt + F` 调用 `formatSQLDataGrip`（`sql-formatter`）；`Ctrl/Cmd + Enter` 执行光标处或选中语句；支持多光标编辑 |
+| 诊断波浪线 | `monacoDiagnostics.ts` | Monaco Markers | 将后端 Parser/Binder 错误坐标映射至 `setModelMarkers` 红色波浪线 |
+| 只读预览 | `components/SQLHighlight.tsx` + `Query/SQLQuery/sqlDialect.ts` | **CodeMirror 6**（轻量） | 历史、JOIN/透视/集合 SQL 只读预览；**严禁引入 Monaco** |
 
-- 必须用 `duckDBDialect`；❌ 禁止 `StandardSQL.spec.keywords` 拼接（`spec` 无词表，`SELECT` 会被当 Identifier）。扩展词表基于 `PostgreSQL.spec.keywords`。
-- 只读 SQL 展示优先 `SQLHighlight`，避免无高亮的 `<pre className="font-mono">`。
+- **离线红线**：严禁在 Monaco 配置中引用外部 CDN；只加载 Monaco 核心编辑特性，不加载 70+ 无关语言 Worker。
+- 只读 SQL 展示优先 `SQLHighlight`（使用 `duckDBDialect`，❌ 禁止 `StandardSQL.spec.keywords` 拼接），避免无高亮的 `<pre className="font-mono">`。
 
 ### 4.3 TypeScript 与表单
 - Props 必须定义接口/类型；禁止滥用 `any`。
@@ -340,7 +357,7 @@ cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdater
 | 表名/别名清洗 | `sanitize_identifier(value, allow_leading_digit=, prefix=)`（用户别名 `True`，文件名默认值 `False`） | `core/data/excel_import_manager.py` |
 | 导出/下载文件名 | `safe_filename_base()`（防 `..` 穿越、引号注入 COPY） | `api/utils/safe_filename.py` |
 | SQL 字符串字面量（前端拼 SQL） | `sqlStringLiteral()` | `frontend/src/utils/sqlLiteral.ts` |
-| SQL 标识符引用 | `'"' + name.replace('"','""') + '"'` 双引号转义 | 各生成器内已有惯例 |
+| SQL 标识符引用 | `quote_identifier()`（双引号转义） | `api/core/common/sql_identifiers.py` |
 
 **禁止**在新代码里重新手写这些 replace/正则。
 
@@ -353,6 +370,14 @@ cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdater
 - AI 供应商 API Key：`core/foundation/crypto_utils.py`（Fernet）。
 - `core/security/encryption.py` 的 Fernet 写路径无调用方（读取兼容用），勿在新代码启用。
 - 任何密码不得明文回传前端（`***ENCRYPTED***` 哨兵回填）。
+
+### 7.7 CPA 财务数据防失真与 Excel 读写规范
+- **导入（`api/core/data/ingestion_precision.py`）**：先忠实读入文本，再按整列无损原则提升为 `BIGINT` / `DECIMAL` / `DATE` 等，**严禁提升为 `DOUBLE`**；命中 `is_identifier_column_name()`（科目编码、凭证号、发票号、银行账号、税号、证件号等）或含前导零 / 超长纯数字串（>18 位）一律保留 `VARCHAR`。
+- **导出（`api/core/data/financial_excel_export.py`）**：同步导出（`query_export.py`）与异步任务下载（`async_tasks.py`）的 `.xlsx` 统一走 `openpyxl` 流式写入：
+  - `DECIMAL` 原生写入并应用千分位数字格式（兼容内置 `numFmtId 4`）；
+  - 标识列、含前导零或超过 15 位有效数字的长编码强制写入文本单元格（`@`）；
+  - 自动计算 CJK 感知列宽并冻结首行表头，支持多 Sheet 导出；
+  - 单 Sheet 超过 **1,048,575 数据行（1,048,576 总行）** 时抛出 `XlsxRowLimitError` 前置拦截，引导改存 CSV 或 Parquet。
 
 ---
 
@@ -429,12 +454,14 @@ return error_json_response(status_code=400, code="VALIDATION_ERROR", message="..
 - [ ] 仅 shadcn/ui + Tailwind v4 标准类；图标 lucide-react；无硬编码颜色 / arbitrary values / `!important`
 - [ ] 服务端数据经 TanStack Query；本后端请求经 `@/api`（新模块已入 barrel）
 - [ ] Mutation 后调用缓存刷新；用户文案走 i18n（zh/en 成对）
+- [ ] 离线与编辑器隔离：`SQLEditor` 保持纯本地 Monaco 打包、零外部 CDN；只读 SQL 预览不引入 Monaco
 - [ ] `npm run lint`、`npx tsc --noEmit`、`npm run test`、`npm run build` 全过
 
 ### 后端 / MCP
 - [ ] 统一响应格式；错误走 `error_json_response`
 - [ ] 异常/日志消息英文（W9020-9023）；用户可控输入走 §7.4 共享原语
-- [ ] pylint 全项目 10/10（pre-commit 同款命令）；pytest 过
+- [ ] 财务数据读写符合 §7.7（导入禁 `DOUBLE` 推断、长编码保文本；导出走 `financial_excel_export.py` 且守 1,048,576 行上限）
+- [ ] pylint 全项目 10/10（pre-commit 同款命令）；pytest 过；桌面打包变更需过 `api/scripts/frozen_smoke.py`
 - [ ] MCP 写类工具接 `confirm_required` 且有门控测试
 
 ### 文档
