@@ -223,3 +223,6 @@ videos/
 .npm-cache/
 # 本地 agent 工作目录
 .agents/
+
+# CPA 审计测试底稿样本（*.xlsx / *.xls 已在上方数据工件兜底规则中忽略）
+test_samples/

@@ -1,3 +1,50 @@
+# CPA Workbench Customization Guidelines (二开专属规范)
+
+本分支基于 `Chenkeliang/duckdb-query` 进行二次开发，目标受众为**内网/离线环境下的注册会计师（CPA）**，核心目标是提供 **VS Code 级 SQL 编辑体验** 与 **零失真财务 Excel 读写能力**。
+
+## 1. 强制约束与架构红线 (Hard Constraints)
+
+### 继承原仓规范
+- 严格遵守原仓技术栈：React 18 + Vite + TypeScript + Tailwind v4 + shadcn/ui（严禁引入 MUI 或其他重型 UI 库）。
+- 保持亮/暗双主题 CSS 变量联动及中英文 i18n 完整。
+- 任何后端路由新增或变更，必须同步更新 `docs/API_CONTRACT_FE_BE.md` 并经 `frontend/src/api/index.ts` 统一导出。
+
+### 编辑器与离线安全红线
+- **作用域隔离**：仅将主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 从 CodeMirror 6 替换为 Monaco Editor；只读 SQL 预览组件（如 `SQLHighlight.tsx`）保持轻量，不引入 Monaco。
+- **100% 本地离线**：Monaco Editor 的所有静态资源与 Web Worker 必须由 Vite 本地打包，**严禁引用任何外部 CDN**，确保审计现场完全断网可用。
+- **原生方言与补全**：词法高亮基于 DuckDB 2.0 关键字（参考现有 `sqlDialect.ts`）编写轻量 Monarch 规则，禁止引入过时的 `monaco-sql-languages`；补全必须桥接后端 DuckDB 原生 `sql_auto_complete()`，而非前端正则硬编码。
+
+### CPA 财务数据防失真红线
+- **导入**：严禁金额列被推断为 `DOUBLE`（仅允许 `DECIMAL` / `BIGINT`）；科目编码、凭证号、银行账号、证件号等必须强制保留前导零与文本类型（`VARCHAR`）。
+- **导出**：防范 DuckDB 原生导出将数值隐式降级为 `DOUBLE` 导致的 15 位以上长编码科学计数法截断；导出超过 1,048,576 行时必须前置拦截并引导改存 CSV/Parquet。
+
+---
+
+## 2. 分阶段改造路线图 (Phased Roadmap)
+
+> **Orchestrator 执行准则**：除非用户明确指定，每次会话**仅执行当前要求的单个阶段**，禁止跨阶段顺手修改无关模块。每个阶段动手前必须先输出 **Implementation Plan** 待用户确认，完成后必须运行对应测试基线并汇报结果。
+
+### Phase 1: 后端 DuckDB 原生补全接口（纯后端）
+- 在 `api/routers/` 新增只读补全接口，在当前会话中安全调用 DuckDB 内置 `SELECT * FROM sql_auto_complete(?)`。
+- 同步更新 `docs/API_CONTRACT_FE_BE.md`。
+- 验收标准：补齐 `pytest` 单元测试，`pytest` 与 `pylint`（10/10）全部通过。
+
+### Phase 2: 主编辑器替换为离线 Monaco Editor（纯前端）
+- 将 `SQLEditor.tsx` 替换为本地离线打包的 Monaco Editor，确保 Vite 开发态与构建态 Web Worker 均无外网请求。
+- 实现 DuckDB 2.0 Monarch 词法高亮、亮/暗主题同步、以及后端 Parser/Binder 错误坐标到 `setModelMarkers` 红色波浪线的映射。
+- 验收标准：`vitest`、TypeScript 类型检查（`tsc`）与构建通过，原有执行/历史/状态流转无回归。
+
+### Phase 3: 补全联调与 VS Code 交互对齐（前后端联调）
+- 在前端注册 `monaco.languages.registerCompletionItemProvider`，对接 Phase 1 后端接口（增加 100ms 左右防抖），并结合本地表元数据展示列类型。
+- 配齐 VS Code 高频快捷键：`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F` SQL 格式化（保留/接入 `sql-formatter`）、多光标编辑。
+- 验收标准：联调防抖无卡顿，CTE/表别名/DuckDB 内置函数均可精准补全。
+
+### Phase 4: 财务级 Excel 导出增强与桌面离线打包
+- 在 Python 后端基于 `openpyxl` 增强 `.xlsx` 导出：支持千分位金额格式、长数字编码强制文本格式、自适应列宽、单表超 100 万行预警，以及多 Sheet 导出能力。
+- 核对 DuckDB 离线扩展（`excel` / `autocomplete`）加载路径，完成 Tauri 2 + PyInstaller Windows 离线打包并在断网环境下通过脱敏审计样本全量验证。
+
+---
+
 # DuckQuery 项目 AGENT 规则（v4.0）
 
 > **更新时间**：2026-07-09（v3.3 → v4.0：补齐桌面版 / MCP / AI / 图表四大块，消除重复，标注规范与现实的已知落差）  
