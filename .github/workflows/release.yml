@@ -117,6 +117,21 @@ jobs:
         id: release_notes
         run: python .github/scripts/load_release_notes.py
 
+      - name: Disable updater artifacts when signing key is absent (forks)
+        env:
+          HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        shell: python
+        run: |
+          import json, os
+          if os.environ["HAS_KEY"] != "true":
+              path = "frontend/src-tauri/tauri.conf.json"
+              with open(path, encoding="utf-8") as fh:
+                  conf = json.load(fh)
+              conf["bundle"]["createUpdaterArtifacts"] = False
+              with open(path, "w", encoding="utf-8") as fh:
+                  json.dump(conf, fh, indent=2, ensure_ascii=False)
+              print("TAURI_SIGNING_PRIVATE_KEY missing: createUpdaterArtifacts disabled")
+
       - name: Build & release with tauri-action
         uses: tauri-apps/tauri-action@v0
         env:
