@@ -203,7 +203,33 @@ jobs:
       - name: Build offline bundle (macOS)
         if: runner.os == 'macOS'
         working-directory: frontend
-        run: npx tauri build --target ${{ matrix.rust_target }} --bundles dmg --config src-tauri/tauri.offline.conf.json
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cleanup_dmg_mounts() {
+            for vol in /Volumes/DuckQuery*; do
+              [ -e "$vol" ] || continue
+              echo "Detaching lingering volume: $vol"
+              hdiutil detach "$vol" -force || true
+            done
+            rm -rf "src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg"
+          }
+
+          for attempt in 1 2 3; do
+            echo "Building macOS offline DMG bundle (attempt ${attempt}/3)..."
+            cleanup_dmg_mounts
+            if npx tauri build --target ${{ matrix.rust_target }} --bundles dmg --config src-tauri/tauri.offline.conf.json --verbose; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::macOS offline DMG build failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::macOS offline DMG build failed on attempt ${attempt}/3; cleaning up and retrying in 10s..."
+            cleanup_dmg_mounts
+            sleep 10
+          done
 
       - name: Build offline bundle (Windows)
         if: runner.os == 'Windows'
