@@ -335,7 +335,9 @@ def main() -> None:
             _check("xlsx has sheet1.xml", "xl/worksheets/sheet1.xml" in names, True)
             _check("xlsx has sheet2.xml", "xl/worksheets/sheet2.xml" in names, True)
             styles_xml = zf.read("xl/styles.xml").decode("utf-8", errors="replace")
-            _check("xlsx thousand separator fmt", "#,##0.00" in styles_xml, True)
+            # openpyxl maps "#,##0.00" to built-in numFmtId 4 and omits it from styles.xml.
+            has_thousand_fmt = "#,##0.00" in styles_xml or 'numFmtId="4"' in styles_xml
+            _check("xlsx thousand separator fmt", has_thousand_fmt, True)
             text_payload = "".join(
                 zf.read(member).decode("utf-8", errors="replace")
                 for member in names
