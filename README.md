@@ -91,11 +91,11 @@ cd duckdb-query
 
 ### Oracle 数据源
 
-在桌面或 Docker 的「扩展」安装社区扩展 `oracle_scanner`，再到「数据库连接 → 新建连接 → Oracle」填写主机、端口、Service Name 和只读账号。点击表可在左侧底部查看表字段、分区、占用空间与 DDL，双击生成预览 SQL。SQL 工作台、JOIN 和导出使用 DuckDB SQL，连接由运行 DuckQuery 后端的机器发起。Oracle 无精度声明的 `NUMBER` 保留为文本，Oracle `DATE` 保留时间。取消请求会丢弃结果并中断 DuckDB，Oracle 端可能继续执行当前数据库调用。
+在桌面或 Docker 的「扩展」安装社区扩展 `oracle_scanner`，再到「数据库连接 → 新建连接 → Oracle」填写主机、端口、Service Name 和只读账号。点击表可在左侧底部查看表字段、分区、占用空间与格式化 DDL，右键选择「打开预览 SQL（100 行）」生成预览 SQL。SQL 工作台、JOIN 和导出使用 DuckDB SQL，连接由运行 DuckQuery 后端的机器发起。Oracle 无精度声明的 `NUMBER` 保留为文本，Oracle `DATE` 保留时间。取消请求会丢弃结果并中断 DuckDB，Oracle 端可能继续执行当前数据库调用。
 
 当前驱动需要账号使用 `12C` 密码验证格式。Oracle 11g 账号使用的旧验证格式无法通过该驱动登录。参见 [oracle_scanner 认证说明](https://github.com/krokozyab/quack-oracle#oracle-offered-the--password-verifier-type-0x-for-this-account)。
 
-DuckDB 本地表与各类数据库连接表均支持点击在左侧底部「表详情」抽屉查看字段、分区、占用空间与建表 DDL（仅查目录元信息、零全表扫描，且不覆盖当前正在编辑的 SQL），并可在表行右侧悬浮一键复制 SELECT 语句或 DDL；Quack 表保留树形展开。双击表名或右键选择「打开预览 SQL（100 行）」只填入 SQL 且不自动执行（当前 SQL 标签已有内容时自动新建独立标签页）；同一服务的相同 Quack SQL 已打开时会切回已有页，已编辑草稿不会被覆盖。
+DuckDB 本地表与各类数据库连接表均支持点击在左侧底部「表详情」抽屉查看字段、占用空间与格式化建表 DDL（MySQL/PostgreSQL/Oracle 等支持分区的外部库同时展示「分区」Tab，DuckDB 隐藏分区；仅查目录元信息、零全表扫描，单击与双击均不覆盖当前正在编辑的 SQL），并可在表行右侧悬浮一键复制默认格式化后的 SELECT 语句或 DDL，右键导出支持 CSV / Parquet / 财务级 Excel（`.xlsx`）；Quack 表保留树形展开与双击打开预览。本地表与数据库连接表经右键「打开预览 SQL（100 行）」只填入 SQL 且不自动执行（当前 SQL 标签已有内容时自动新建独立标签页）；同一服务的相同 Quack SQL 已打开时会切回已有页，已编辑草稿不会被覆盖。
 
 ### 图表与 AI 建议
 
