@@ -208,6 +208,7 @@ export function resolveEditorFontFamily(): string {
   if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
     const value = getComputedStyle(document.documentElement)
       .getPropertyValue('--font-mono')
+      .replace(/\s+/g, ' ')
       .trim();
     if (value) {
       return value;

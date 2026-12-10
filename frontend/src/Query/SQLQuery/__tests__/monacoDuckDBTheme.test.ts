@@ -5,6 +5,7 @@ import {
   MONACO_THEME_LIGHT,
   parseHslTripletToHex,
   resolveCssTokenHex,
+  resolveEditorFontFamily,
   syncMonacoTheme,
 } from '../monacoDuckDBTheme';
 
@@ -124,5 +125,13 @@ describe('monacoDuckDBTheme', () => {
       expect.objectContaining({ base: 'vs-dark', inherit: true })
     );
     expect(setTheme).toHaveBeenCalledWith(MONACO_THEME_DARK);
+  });
+
+  it('normalizes multiline whitespace in --font-mono for Monaco fontFamily', () => {
+    document.documentElement.style.setProperty(
+      '--font-mono',
+      '  "JetBrains Mono",\n    ui-monospace,   monospace  '
+    );
+    expect(resolveEditorFontFamily()).toBe('"JetBrains Mono", ui-monospace, monospace');
   });
 });

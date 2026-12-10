@@ -250,6 +250,7 @@ const stubState = vi.hoisted(() => {
   const defineTheme = vi.fn();
   const setTheme = vi.fn();
   const setModelMarkers = vi.fn();
+  const remeasureFonts = vi.fn();
   const createModel = vi.fn((value: string) => {
     currentValue = value;
     return model;
@@ -317,6 +318,7 @@ const stubState = vi.hoisted(() => {
       defineTheme,
       setTheme,
       setModelMarkers,
+      remeasureFonts,
       setModelLanguage: vi.fn(),
       createModel,
       create,
@@ -333,6 +335,7 @@ const stubState = vi.hoisted(() => {
     defineTheme,
     setTheme,
     setModelMarkers,
+    remeasureFonts,
     editorDispose,
     modelDispose,
     updateOptions,
@@ -794,6 +797,65 @@ describe('SQLEditor (Monaco)', () => {
       'aria-disabled',
       'true'
     );
+  });
+
+  it('waits on document.fonts and calls remeasureFonts once fonts finish loading (2026-12-10 drift regression)', async () => {
+    const originalFontsDescriptor = Object.getOwnPropertyDescriptor(document, 'fonts');
+    const originalRaf = globalThis.requestAnimationFrame;
+    let resolveReady!: () => void;
+    const resolveLoads: Array<(faces: unknown[]) => void> = [];
+    const ready = new Promise<void>((res) => {
+      resolveReady = res;
+    });
+    const load = vi.fn(
+      () =>
+        new Promise<unknown[]>((res) => {
+          resolveLoads.push(res);
+        })
+    );
+    const addEventListener = vi.fn();
+
+    document.documentElement.style.setProperty(
+      '--font-mono',
+      '"JetBrains Mono", ui-monospace, monospace'
+    );
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { ready, load, addEventListener },
+    });
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+
+    try {
+      render(<SQLEditor value="select val1io AS asj1lkj" />);
+
+      expect(load).toHaveBeenCalledWith('400 13px "JetBrains Mono"');
+      expect(load).toHaveBeenCalledWith('700 13px "JetBrains Mono"');
+      expect(stubState.remeasureFonts).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveReady();
+        for (const res of resolveLoads) {
+          res([]);
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await waitFor(() => {
+        expect(stubState.remeasureFonts).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      document.documentElement.removeAttribute('style');
+      if (originalFontsDescriptor) {
+        Object.defineProperty(document, 'fonts', originalFontsDescriptor);
+      } else {
+        Reflect.deleteProperty(document, 'fonts');
+      }
+      globalThis.requestAnimationFrame = originalRaf;
+    }
   });
 });
 

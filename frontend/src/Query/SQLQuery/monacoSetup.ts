@@ -17,7 +17,8 @@ import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
 import { registerDuckDBCompletionProvider } from './monacoDuckDBCompletion';
 import { registerDuckDBFormattingProviders } from './monacoDuckDBFormatter';
 import { registerDuckDBLanguage } from './monacoDuckDBLanguage';
-import { syncMonacoTheme } from './monacoDuckDBTheme';
+import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
+import { ensureMonacoFontsSynced } from './monacoFontSync';
 import { getSqlEditorIsDarkMode } from './useSqlEditorDarkMode';
 
 export type MonacoApi = typeof monaco;
@@ -44,6 +45,10 @@ export function getMonaco(): MonacoApi {
     registerDuckDBCompletionProvider(monaco);
     registerDuckDBFormattingProviders(monaco);
     syncMonacoTheme(monaco, getSqlEditorIsDarkMode());
+    ensureMonacoFontsSynced(monaco, {
+      fontFamily: resolveEditorFontFamily(),
+      fontSize: 13,
+    });
     initialized = true;
   }
   return monaco;

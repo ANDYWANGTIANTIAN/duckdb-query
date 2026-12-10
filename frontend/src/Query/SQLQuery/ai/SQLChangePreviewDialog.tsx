@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from '@/components/ui/button';
 import { DUCKDB_MONACO_LANGUAGE_ID } from '../monacoDuckDBLanguage';
 import { resolveEditorFontFamily, syncMonacoTheme } from '../monacoDuckDBTheme';
+import { ensureMonacoFontsSynced } from '../monacoFontSync';
 import { getMonaco } from '../monacoSetup';
 import { useSqlEditorDarkMode } from '../useSqlEditorDarkMode';
 
@@ -34,6 +35,8 @@ export function SQLChangePreviewDialog({
     if (!host) return;
     const monaco = getMonaco();
     syncMonacoTheme(monaco, isDarkMode);
+    const fontFamily = resolveEditorFontFamily();
+    const fontSize = 13;
 
     const originalModel = monaco.editor.createModel(beforeSql, DUCKDB_MONACO_LANGUAGE_ID);
     const modifiedModel = monaco.editor.createModel(afterSql, DUCKDB_MONACO_LANGUAGE_ID);
@@ -48,9 +51,14 @@ export function SQLChangePreviewDialog({
       scrollBeyondLastLine: false,
       lineNumbers: 'on',
       renderOverviewRuler: false,
-      fontFamily: resolveEditorFontFamily(),
-      fontSize: 13,
+      fontFamily,
+      fontSize,
       padding: { top: 8, bottom: 8 },
+    });
+
+    const disposeFontSync = ensureMonacoFontsSynced(monaco, {
+      fontFamily,
+      fontSize,
     });
 
     diffEditor.setModel({ original: originalModel, modified: modifiedModel });
@@ -61,6 +69,7 @@ export function SQLChangePreviewDialog({
     diffEditor.getModifiedEditor().getDomNode()?.setAttribute('aria-label', afterLabel);
 
     return () => {
+      disposeFontSync();
       diffEditor.dispose();
       originalModel.dispose();
       modifiedModel.dispose();

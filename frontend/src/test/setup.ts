@@ -17,6 +17,7 @@ vi.mock('@/Query/SQLQuery/monacoSetup', () => ({
         `<span class="mtk1">${escapeHtml(text)}</span>`,
       defineTheme: () => {},
       setTheme: () => {},
+      remeasureFonts: () => {},
     },
   }),
 }));

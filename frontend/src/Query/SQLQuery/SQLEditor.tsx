@@ -37,6 +37,7 @@ import {
 } from './monacoDuckDBCompletion';
 import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
 import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
+import { ensureMonacoFontsSynced } from './monacoFontSync';
 import { getMonaco } from './monacoSetup';
 import {
   extractSelectionSql,
@@ -132,20 +133,23 @@ function isSelectionNonEmpty(
   );
 }
 
+const EDITOR_FONT_SIZE = 13;
+
 function buildEditorOptions(params: {
   fill: boolean;
   readOnly: boolean;
   theme: string;
+  fontFamily?: string;
 }): Monaco.editor.IStandaloneEditorConstructionOptions {
-  const { fill, readOnly, theme } = params;
+  const { fill, readOnly, theme, fontFamily = resolveEditorFontFamily() } = params;
   return {
     language: DUCKDB_MONACO_LANGUAGE_ID,
     theme,
     readOnly,
     contextmenu: false,
     automaticLayout: true,
-    fontFamily: resolveEditorFontFamily(),
-    fontSize: 13,
+    fontFamily,
+    fontSize: EDITOR_FONT_SIZE,
     lineHeight: 22,
     padding: { top: 8, bottom: 8 },
     minimap: { enabled: false },
@@ -271,6 +275,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     monacoRef.current = monaco;
 
     const initialTheme = syncMonacoTheme(monaco, getSqlEditorIsDarkMode());
+    const fontFamily = resolveEditorFontFamily();
     const model = monaco.editor.createModel(value, DUCKDB_MONACO_LANGUAGE_ID);
     setModelCompletionContext(model, {
       tables,
@@ -288,7 +293,13 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
         fill,
         readOnly,
         theme: initialTheme,
+        fontFamily,
       }),
+    });
+
+    const disposeFontSync = ensureMonacoFontsSynced(monaco, {
+      fontFamily,
+      fontSize: EDITOR_FONT_SIZE,
     });
 
     modelRef.current = model;
@@ -483,6 +494,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     }
 
     return () => {
+      disposeFontSync();
       clearModelCompletionContext(model);
       actionDisposables.forEach((d) => d?.dispose?.());
       selectionDisposable?.dispose?.();
