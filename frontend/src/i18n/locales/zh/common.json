@@ -262,6 +262,7 @@
     "noIndexes": "暂无索引信息",
     "profile": "数据画像",
     "exportTable": "导出数据",
+    "exportFormatXlsx": "Excel (.xlsx)",
     "exportStarted": "正在导出 {{tableName}}…",
     "exportFailed": "导出失败: {{error}}",
     "deleteTable": "删除表",
@@ -792,7 +793,18 @@
       "runCurrentStatement": "运行当前语句",
       "runAll": "运行全部语句",
       "runAllTooltip": "串行执行全部 {{count}} 条语句",
-      "cancelBatch": "取消 ({{current}}/{{total}})"
+      "cancelBatch": "取消 ({{current}}/{{total}})",
+      "contextMenu": {
+        "changeAllOccurrences": "更改所有匹配项",
+        "formatDocument": "格式化文档",
+        "formatSelection": "格式化选中内容",
+        "find": "查找与替换",
+        "cut": "剪切",
+        "copy": "复制",
+        "paste": "粘贴",
+        "selectAll": "全选",
+        "commandPalette": "命令面板"
+      }
     },
     "import": {
       "title": "保存为 DuckDB 表",

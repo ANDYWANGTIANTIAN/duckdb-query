@@ -108,9 +108,9 @@ export function generateExternalTableReference(table: SelectedTable): {
 
 ```
 用户操作左侧表：
-  - 单击表名 → 选中表并在左侧底部打开「表详情」抽屉（字段 / 分区 / 详情，零全表扫描），不覆盖编辑区 SQL
-  - 悬停表行 → 点击右侧悬浮按钮一键复制 SELECT * FROM ... LIMIT N; 或 DDL
-  - 双击表名 / 右键「打开预览 SQL」→ 若当前 SQL 标签已有内容则新建标签填入，否则就地填入（均不自动执行）
+  - 单击/双击表名 → 选中表并在左侧底部打开「表详情」抽屉（字段 / 详情；外部数据库按需显示分区，DuckDB 不展示分区，零全表扫描），不向编辑区写入或覆盖 SQL
+  - 悬停表行 / 表详情顶部 → 一键复制默认格式化后的 SELECT * FROM ... LIMIT N; 或建表 DDL
+  - 右键表名 →「打开预览 SQL（100 行）」（若当前 SQL 标签已有内容则新建标签填入，否则就地填入，均不自动执行）/「预览数据」/「导出数据」（支持 CSV / Parquet / Excel `.xlsx`）等
     ↓
 用户编写或划选 SQL 后点击「执行」/「部分运行」（或 Ctrl/Cmd+Enter）
     ↓
@@ -242,7 +242,7 @@ export function generateDatabaseAlias(connection: DatabaseConnection): string {
 
 ## 版本历史
 
-- **v2.5** (2026-12-09): 对齐工作台交互升级——点击表仅在左侧底部展开 `TableDetailDrawer`（零全表扫描，不覆盖 SQL）、悬停一键复制 SELECT/DDL、脏草稿双击新建 Tab；`TableSource.type` 补充 `'quack'`；补充划选「部分运行」与分号多语句串行执行；结果区改为默认开启的列表式「运行记录」（结果 / 日志 / 概览）
+- **v2.5** (2026-12-09): 对齐工作台交互升级——点击/双击表仅展开左侧底部 `TableDetailDrawer`（零全表扫描，DuckDB 隐藏分区 Tab，绝不覆盖 SQL）、悬停/详情一键复制默认格式化 SELECT/DDL、右键「打开预览 SQL」在脏草稿时新建 Tab、表右键支持导出 `.xlsx`；`TableSource.type` 补充 `'quack'`；补充划选「部分运行」与分号多语句串行执行；SQL 编辑器右键菜单支持亮/暗主题联动与中英文翻译；结果区改为默认开启的列表式「运行记录」（结果 / 日志 / 概览）
 - **v2.4** (2026-07-09): 「关键代码」改为结构描述+指针（旧代码块含已删除的 `'external'` 分支与硬编码 LIMIT）；新增同步取消全链路、槽位化竞态控制、联邦优化器/看门狗、异步结果表命名与 overwrite 守卫
 - **v2.3** (2026-06-02): 补充 AI 端点(契约 §9.2)、AI/LLM 配置、Demo(DuckDB-Wasm)旁路
 - **v2.2** (2026-05-21): 移除可视化构建器描述；补充透视 `pivot-query` 路径

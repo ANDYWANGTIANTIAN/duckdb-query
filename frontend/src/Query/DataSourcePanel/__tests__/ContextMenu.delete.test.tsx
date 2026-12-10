@@ -24,6 +24,7 @@ vi.mock('@/api', () => ({
   exportQueryResults: vi.fn(),
   getExternalTableDetail: vi.fn(),
   getQueryExportDownloadUrl: vi.fn(),
+  saveQueryExportToPath: vi.fn(),
 }));
 
 vi.mock('@/utils/cacheInvalidation', () => ({
@@ -38,14 +39,24 @@ vi.mock('@/hooks/useDataSources', () => ({
   invalidateDataSources: vi.fn(),
 }));
 
+vi.mock('@/hooks/useTableColumns', () => ({
+  invalidateTableColumns: vi.fn(),
+}));
+
+vi.mock('@/hooks/useTableOverview', () => ({
+  invalidateTableOverview: vi.fn(),
+}));
+
 vi.mock('@/utils/toastHelpers', () => ({
   showDownloadStartedToast: vi.fn(),
   showErrorToast: vi.fn(),
+  showSavedToToast: vi.fn(),
   showSuccessToast: vi.fn(),
 }));
 
-vi.mock('@/desktop/openExternal', () => ({ openExternal: vi.fn() }));
-vi.mock('sonner', () => ({ toast: { info: vi.fn() } }));
+vi.mock('@/desktop/openExternal', () => ({ isTauri: () => false, openExternal: vi.fn() }));
+vi.mock('@/desktop/saveLocal', () => ({ pickSavePath: vi.fn() }));
+vi.mock('sonner', () => ({ toast: { info: vi.fn(), error: vi.fn() } }));
 
 vi.mock('@/components/ui/context-menu', () => ({
   ContextMenu: ({ children }: React.PropsWithChildren) => <>{children}</>,

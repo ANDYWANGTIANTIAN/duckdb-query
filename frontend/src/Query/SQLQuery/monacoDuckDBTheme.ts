@@ -240,6 +240,8 @@ export function buildMonacoThemeData(
   const diffRemovedTextBg = resolveCssTokenHex('--error', defaults.error, 0.18);
   const diffInsertedLineBg = resolveCssTokenHex('--success', defaults.success, 0.08);
   const diffInsertedTextBg = resolveCssTokenHex('--success', defaults.success, 0.18);
+  const widgetShadow =
+    parseHslTripletToHex('0 0% 0%', isDarkMode ? 0.5 : 0.16) ?? border;
   const transparent = parseHslTripletToHex('0 0% 0%', 0) ?? background;
 
   const synKeyword = stripLeadingHash(
@@ -302,14 +304,38 @@ export function buildMonacoThemeData(
       'editorGutter.background': background,
       'editorError.foreground': errorColor,
       'editorWidget.background': surfaceElevated,
+      'editorWidget.foreground': foreground,
       'editorWidget.border': border,
       'editorHoverWidget.background': surfaceElevated,
+      'editorHoverWidget.foreground': foreground,
       'editorHoverWidget.border': border,
       'editorSuggestWidget.background': surfaceElevated,
       'editorSuggestWidget.border': border,
       'editorSuggestWidget.selectedBackground': surfaceHover,
       'editorSuggestWidget.foreground': foreground,
       'editorSuggestWidget.highlightForeground': primary,
+      'widget.border': border,
+      'widget.shadow': widgetShadow,
+      'menu.background': surfaceElevated,
+      'menu.foreground': foreground,
+      'menu.selectionBackground': surfaceHover,
+      'menu.selectionForeground': foreground,
+      'menu.border': border,
+      'menu.separatorBackground': border,
+      'quickInput.background': surfaceElevated,
+      'quickInput.foreground': foreground,
+      'quickInputTitle.background': surface,
+      'quickInputList.focusBackground': surfaceHover,
+      'quickInputList.focusForeground': foreground,
+      'list.hoverBackground': surfaceHover,
+      'list.hoverForeground': foreground,
+      'list.activeSelectionBackground': surfaceHover,
+      'list.activeSelectionForeground': foreground,
+      'list.highlightForeground': primary,
+      'input.background': background,
+      'input.foreground': foreground,
+      'input.border': border,
+      'focusBorder': primary,
       'diffEditor.removedLineBackground': diffRemovedLineBg,
       'diffEditor.removedTextBackground': diffRemovedTextBg,
       'diffEditor.insertedLineBackground': diffInsertedLineBg,

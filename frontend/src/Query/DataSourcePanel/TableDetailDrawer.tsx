@@ -23,6 +23,7 @@ import { APP_CONFIG_QUERY_KEY, type AppConfig } from '@/hooks/useAppConfig';
 import { invalidateTableOverview, useTableOverview } from '@/hooks/useTableOverview';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import { generateExternalTableReference } from '@/utils/sqlUtils';
+import { buildFormattedTableSelectSQL, formatTableDDL } from '@/utils/sqlFormatter';
 import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
 import { queueWorkbenchCommand } from '../workbenchCommands';
 
@@ -71,6 +72,24 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
   const [ddlCopied, setDdlCopied] = React.useState(false);
   const [copiedColumn, setCopiedColumn] = React.useState<string | null>(null);
 
+  const isDuckDBTable =
+    table.source === 'duckdb' ||
+    table.connection?.type === 'duckdb' ||
+    overview?.source_type === 'duckdb';
+  const isSqliteTable =
+    table.connection?.type === 'sqlite' || overview?.source_type === 'sqlite';
+  const showPartitionsTab =
+    !isDuckDBTable &&
+    (!isSqliteTable || (overview?.partitions?.length ?? 0) > 0);
+  const effectiveTab: DetailTab =
+    !showPartitionsTab && activeTab === 'partitions' ? 'columns' : activeTab;
+
+  React.useEffect(() => {
+    if (!showPartitionsTab && activeTab === 'partitions') {
+      setActiveTab('columns');
+    }
+  }, [showPartitionsTab, activeTab]);
+
   React.useEffect(() => {
     setColumnSearch('');
     setPartitionSearch('');
@@ -108,6 +127,11 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
     );
   }, [overview?.partitions, partitionSearch]);
 
+  const formattedDdl = React.useMemo(
+    () => (overview?.ddl ? formatTableDDL(overview.ddl) : ''),
+    [overview?.ddl]
+  );
+
   const handleCycleSort = () => {
     setSortDirection((prev) =>
       prev === 'none' ? 'asc' : prev === 'asc' ? 'desc' : 'none'
@@ -120,7 +144,9 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
       queryClient.getQueryData<AppConfig>(APP_CONFIG_QUERY_KEY)?.maxQueryRows ??
       DEFAULT_MAX_QUERY_ROWS;
     try {
-      await navigator.clipboard.writeText(`SELECT * FROM ${qualifiedName} LIMIT ${maxRows};`);
+      await navigator.clipboard.writeText(
+        buildFormattedTableSelectSQL(qualifiedName, maxRows)
+      );
       setSelectCopied(true);
       window.setTimeout(() => setSelectCopied(false), 1500);
       showSuccessToast(
@@ -134,9 +160,9 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
   };
 
   const handleCopyDdl = async () => {
-    if (!overview?.ddl) return;
+    if (!formattedDdl) return;
     try {
-      await navigator.clipboard.writeText(overview.ddl);
+      await navigator.clipboard.writeText(formattedDdl);
       setDdlCopied(true);
       window.setTimeout(() => setDdlCopied(false), 1500);
       showSuccessToast(
@@ -209,11 +235,15 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
           {(
             [
               ['columns', t('dataSource.detail.columns', '字段')],
-              ['partitions', t('dataSource.detail.partitions', '分区')],
+              ...(showPartitionsTab
+                ? ([['partitions', t('dataSource.detail.partitions', '分区')]] as Array<
+                    [DetailTab, string]
+                  >)
+                : []),
               ['details', t('dataSource.detail.details', '详情')],
             ] as Array<[DetailTab, string]>
           ).map(([tabKey, label]) => {
-            const selected = activeTab === tabKey;
+            const selected = effectiveTab === tabKey;
             return (
               <button
                 key={tabKey}
@@ -350,7 +380,7 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
             {t('common.noData', '无数据')}
           </div>
-        ) : activeTab === 'columns' ? (
+        ) : effectiveTab === 'columns' ? (
           <div className="flex h-full flex-col">
             <div className="shrink-0 border-b border-border/60 p-2">
               <div className="relative">
@@ -468,7 +498,7 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
               )}
             </div>
           </div>
-        ) : activeTab === 'partitions' ? (
+        ) : effectiveTab === 'partitions' ? (
           <div className="flex h-full flex-col">
             {overview.partitions.length > 0 ? (
               <>
@@ -637,7 +667,7 @@ export const TableDetailDrawer: React.FC<TableDetailDrawerProps> = ({
                 </Button>
               </div>
               <SQLHighlight
-                sql={overview.ddl}
+                sql={formattedDdl}
                 compact
                 scrollable
                 minHeight="84px"

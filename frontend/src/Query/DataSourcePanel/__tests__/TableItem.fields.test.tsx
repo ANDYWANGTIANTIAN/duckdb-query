@@ -9,6 +9,7 @@ import { DatabaseConnectionNode } from '../DatabaseConnectionNode';
 import { __resetWorkbenchCommands, registerWorkbenchCommand } from '@/Query/workbenchCommands';
 import { APP_CONFIG_QUERY_KEY } from '@/hooks/useAppConfig';
 import { invalidateAfterDatabaseChange } from '@/utils/cacheInvalidation';
+import { buildFormattedTableSelectSQL, formatTableDDL } from '@/utils/sqlFormatter';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import type { TableOverview } from '@/api';
 
@@ -171,20 +172,22 @@ describe('TableItem hover actions and inspection', () => {
     noDataWork();
   });
 
-  it('copies SELECT SQL with configured maxQueryRows on hover button click', async () => {
+  it('copies formatted SELECT SQL with configured maxQueryRows on hover button click', async () => {
     const state = mountTableItem();
     state.client.setQueryData(APP_CONFIG_QUERY_KEY, { maxQueryRows: 500 });
 
     await userEvent.click(screen.getByRole('button', { name: 'dataSource.copySelectSql' }));
 
-    expect(clipboardWriteText).toHaveBeenCalledWith('SELECT * FROM orders LIMIT 500;');
+    const expectedSql = buildFormattedTableSelectSQL('orders', 500);
+    expect(expectedSql).toContain('\n');
+    expect(clipboardWriteText).toHaveBeenCalledWith(expectedSql);
     expect(state.onSelect).not.toHaveBeenCalled();
     expect(state.onInspect).not.toHaveBeenCalled();
     noDataWork();
   });
 
   it.each(['mysql', 'postgresql', 'sqlite', 'duckdb'] as const)(
-    'copies %s table DDL using overview endpoint with schema identity and caches result',
+    'copies formatted %s table DDL using overview endpoint with schema identity and caches result',
     async (type) => {
       const table: SelectedTableObject = {
         name: 'orders',
@@ -204,9 +207,11 @@ describe('TableItem hover actions and inspection', () => {
           table.schema
         );
       });
-      expect(clipboardWriteText).toHaveBeenCalledWith(
+      const expectedDdl = formatTableDDL(
         'CREATE TABLE orders (amount DECIMAL(38,19), account_no VARCHAR);'
       );
+      expect(expectedDdl).toContain('\n');
+      expect(clipboardWriteText).toHaveBeenCalledWith(expectedDdl);
 
       // Second click hits React Query cache without duplicate request
       await userEvent.click(copyDdlBtn);
@@ -229,7 +234,7 @@ describe('TableItem hover actions and inspection', () => {
     expect(api.getDuckDBTableOverview).not.toHaveBeenCalled();
   });
 
-  it('keeps double-click preview SQL dispatch separate from hover copy actions', async () => {
+  it('never writes SQL preview when double-clicking table row or hover copy actions', async () => {
     const state = mountTableItem(local, { selectionMode: 'multiple' });
     const preview = vi.fn();
     registerWorkbenchCommand('openTableQuery', preview);
@@ -238,7 +243,7 @@ describe('TableItem hover actions and inspection', () => {
     expect(preview).not.toHaveBeenCalled();
 
     await userEvent.dblClick(screen.getByText('orders'));
-    expect(preview).toHaveBeenCalledExactlyOnceWith('SELECT * FROM orders LIMIT 100;');
+    expect(preview).not.toHaveBeenCalled();
     expect(state.onSelect).toHaveBeenCalledTimes(1);
     noDataWork();
   });
@@ -270,15 +275,32 @@ describe('TableDetailDrawer', () => {
     noDataWork();
   });
 
-  it('renders partitions tab with DuckDB row group note and explicit partitions for remote tables', async () => {
+  it('hides partitions tab for local and external DuckDB tables while keeping details and Row Groups', async () => {
     mountDrawer();
     await screen.findByText('amount');
 
-    await userEvent.click(screen.getByRole('tab', { name: /dataSource\.detail\.partitions/ }));
-    expect(await screen.findByText('dataSource.detail.noPartitions')).toBeInTheDocument();
-    expect(screen.getByText('dataSource.detail.duckdbPartitionNote 2')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /dataSource\.detail\.columns/ })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /dataSource\.detail\.partitions/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /dataSource\.detail\.details/ })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('tab', { name: /dataSource\.detail\.details/ }));
+    expect(await screen.findByText('dataSource.detail.rowGroups')).toBeInTheDocument();
     cleanup();
 
+    const externalDuckDbTable: SelectedTableObject = {
+      name: 'ledger_duck',
+      source: 'external',
+      connection: { id: 'duck-1', name: 'AttachedDuck', type: 'duckdb' },
+    };
+    api.getExternalTableOverview.mockResolvedValueOnce(
+      makeOverview({ table_name: 'ledger_duck', source_type: 'duckdb', engine: 'DuckDB' })
+    );
+    mountDrawer(externalDuckDbTable);
+    await screen.findByText('amount');
+    expect(screen.queryByRole('tab', { name: /dataSource\.detail\.partitions/ })).not.toBeInTheDocument();
+  });
+
+  it('renders partitions tab for remote tables and falls back to columns when switching to DuckDB', async () => {
     const remoteTable: SelectedTableObject = {
       name: 'ledger',
       source: 'external',
@@ -287,6 +309,7 @@ describe('TableDetailDrawer', () => {
     api.getExternalTableOverview.mockResolvedValueOnce(
       makeOverview({
         table_name: 'ledger',
+        source_type: 'mysql',
         engine: 'InnoDB',
         partitions: [
           {
@@ -298,25 +321,63 @@ describe('TableDetailDrawer', () => {
         ],
       })
     );
-    mountDrawer(remoteTable);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { rerender } = render(
+      <QueryClientProvider client={client}>
+        <TableDetailDrawer
+          table={remoteTable}
+          height={260}
+          onClose={vi.fn()}
+          onStartResize={vi.fn()}
+        />
+      </QueryClientProvider>
+    );
     await screen.findByText('amount');
     await userEvent.click(screen.getByRole('tab', { name: /dataSource\.detail\.partitions/ }));
     expect(await screen.findByText('p2025')).toBeInTheDocument();
     expect(screen.getByText('VALUES LESS THAN (2026)')).toBeInTheDocument();
     expect(screen.getByText('1.00 MB')).toBeInTheDocument();
+
+    // Switch back to a local DuckDB table while on the partitions tab -> resets to columns cleanly
+    rerender(
+      <QueryClientProvider client={client}>
+        <TableDetailDrawer
+          table={local}
+          height={260}
+          onClose={vi.fn()}
+          onStartResize={vi.fn()}
+        />
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText('DECIMAL(38,19)')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /dataSource\.detail\.partitions/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /dataSource\.detail\.columns/ })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
   });
 
-  it('renders details tab with metadata, formatted storage size, and static DDL highlight', async () => {
-    mountDrawer();
+  it('renders details tab with metadata, formatted storage size, formatted DDL highlight, and formatted copies', async () => {
+    const drawer = mountDrawer();
+    drawer.client.setQueryData(APP_CONFIG_QUERY_KEY, { maxQueryRows: 200 });
     await screen.findByText('amount');
 
+    const expectedDdl = formatTableDDL(
+      'CREATE TABLE orders (amount DECIMAL(38,19), account_no VARCHAR);'
+    );
     await userEvent.click(screen.getByRole('tab', { name: /dataSource\.detail\.details/ }));
     expect(await screen.findByText('BASE TABLE')).toBeInTheDocument();
     expect(screen.getByText('2.00 KB')).toBeInTheDocument();
     expect(screen.getByText('Financial ledger entries')).toBeInTheDocument();
-    expect(screen.getByTestId('sql-highlight')).toHaveTextContent(
-      'CREATE TABLE orders (amount DECIMAL(38,19), account_no VARCHAR);'
+    expect(screen.getByTestId('sql-highlight').textContent).toBe(expectedDdl);
+
+    await userEvent.click(screen.getByRole('button', { name: 'dataSource.copySelectSql' }));
+    expect(clipboardWriteText).toHaveBeenLastCalledWith(
+      buildFormattedTableSelectSQL('orders', 200)
     );
+
+    await userEvent.click(screen.getAllByRole('button', { name: 'dataSource.copyDdl' })[0]);
+    expect(clipboardWriteText).toHaveBeenLastCalledWith(expectedDdl);
     noDataWork();
   });
 

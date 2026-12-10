@@ -248,6 +248,7 @@
     "viewStructure": "View Structure",
     "profile": "Data Profile",
     "exportTable": "Export Data",
+    "exportFormatXlsx": "Excel (.xlsx)",
     "exportStarted": "Exporting {{tableName}}…",
     "exportFailed": "Export failed: {{error}}",
     "deleteTable": "Delete Table",
@@ -792,7 +793,18 @@
       "runCurrentStatement": "Run Current Statement",
       "runAll": "Run All Statements",
       "runAllTooltip": "Run all {{count}} statements serially",
-      "cancelBatch": "Cancel ({{current}}/{{total}})"
+      "cancelBatch": "Cancel ({{current}}/{{total}})",
+      "contextMenu": {
+        "changeAllOccurrences": "Change All Occurrences",
+        "formatDocument": "Format Document",
+        "formatSelection": "Format Selection",
+        "find": "Find and Replace",
+        "cut": "Cut",
+        "copy": "Copy",
+        "paste": "Paste",
+        "selectAll": "Select All",
+        "commandPalette": "Command Palette"
+      }
     },
     "import": {
       "title": "Save as DuckDB table",

@@ -4,7 +4,13 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { formatSQLDataGrip, formatSQLCompact, hasDuckDBSpecificSyntax } from '@/utils/sqlFormatter';
+import {
+  buildFormattedTableSelectSQL,
+  formatSQLCompact,
+  formatSQLDataGrip,
+  formatTableDDL,
+  hasDuckDBSpecificSyntax,
+} from '@/utils/sqlFormatter';
 
 describe('formatSQLDataGrip', () => {
   describe('基本关键字格式化', () => {
@@ -242,3 +248,53 @@ describe('hasDuckDBSpecificSyntax', () => {
     expect(hasDuckDBSpecificSyntax(sql)).toBe(false);
   });
 });
+
+describe('buildFormattedTableSelectSQL', () => {
+  it('应该生成默认格式化后的 SELECT ... LIMIT 语句', () => {
+    const result = buildFormattedTableSelectSQL('"Knot_表"', 10000);
+    expect(result).toBe('SELECT\n    *\nFROM\n    "Knot_表"\nLIMIT\n    10000;');
+  });
+});
+
+describe('formatTableDDL', () => {
+  it('应该将紧凑的 DuckDB CREATE TABLE DDL 格式化为多行且保留 DECIMAL 精度', () => {
+    const ddl = 'CREATE TABLE orders (amount DECIMAL(38,19), account_no VARCHAR);';
+    const result = formatTableDDL(ddl);
+    expect(result).toBe(
+      'CREATE TABLE orders (\n    amount DECIMAL(38, 19),\n    account_no VARCHAR\n);'
+    );
+  });
+
+  it('应该正确保留带中文与引号的 DuckDB 列定义', () => {
+    const ddl = 'CREATE TABLE "财务凭证"("科目编码" VARCHAR, "借方金额" DECIMAL(18,2), "摘要" VARCHAR);';
+    const result = formatTableDDL(ddl);
+    expect(result).toContain('CREATE TABLE "财务凭证"');
+    expect(result).toContain('\n');
+    expect(result).toContain('"科目编码" VARCHAR');
+    expect(result).toContain('"借方金额" DECIMAL(18, 2)');
+  });
+
+  it('应该兼容外部库 MySQL 反引号 DDL 兜底格式化', () => {
+    const ddl = 'CREATE TABLE `orders` (`id` int NOT NULL, `amt` decimal(18,2)) ENGINE=InnoDB;';
+    const result = formatTableDDL(ddl);
+    expect(result).toContain('CREATE TABLE `orders`');
+    expect(result).toContain('\n');
+    expect(result).toContain('`id` INT NOT NULL');
+    expect(result).toContain('`amt` DECIMAL(18, 2)');
+    expect(result).toContain('ENGINE = InnoDB;');
+  });
+
+  it('应该格式化 CREATE VIEW DDL', () => {
+    const ddl = 'create view v_orders as select id, amount from orders;';
+    const result = formatTableDDL(ddl);
+    expect(result).toContain('CREATE VIEW v_orders AS');
+    expect(result).toContain('SELECT');
+    expect(result).toContain('\n');
+  });
+
+  it('应该在空输入时原样返回', () => {
+    expect(formatTableDDL('')).toBe('');
+    expect(formatTableDDL('   ')).toBe('   ');
+  });
+});
+

@@ -8,7 +8,8 @@
  * - Read-only guard on apiRef.insertText and clean disposal on unmount
  */
 import { createRef } from 'react';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 type ContentListener = (event: { changes: unknown[]; isFlush: boolean }) => void;
@@ -205,6 +206,7 @@ const stubState = vi.hoisted(() => {
     getAction: vi.fn((_actionId: string) => ({
       run: actionRunMock,
     })),
+    trigger: vi.fn(),
     addCommand: vi.fn((keybinding: number, handler: () => void) => {
       commands.set(keybinding, handler);
       return `cmd-${keybinding}`;
@@ -325,6 +327,7 @@ const stubState = vi.hoisted(() => {
     monacoMock,
     model,
     editorInstance,
+    create,
     commands,
     actions,
     defineTheme,
@@ -370,6 +373,7 @@ describe('SQLEditor (Monaco)', () => {
   });
 
   afterEach(() => {
+    cleanup();
     document.documentElement.classList.remove('dark');
   });
 
@@ -648,4 +652,148 @@ describe('SQLEditor (Monaco)', () => {
       endColumn: 1,
     });
   });
+
+  it('disables built-in Monaco contextmenu and opens localized theme-aware context menu actions', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const readText = vi.fn().mockResolvedValue(' FROM orders');
+    Object.assign(navigator, { clipboard: { writeText, readText } });
+
+    const onExecute = vi.fn();
+    const onFormat = vi.fn();
+    const onChange = vi.fn();
+    const { container } = render(
+      <SQLEditor
+        value={'SELECT 1 AS a;\nSELECT 2 AS b;'}
+        onExecute={onExecute}
+        onFormat={onFormat}
+        onChange={onChange}
+        fill
+      />
+    );
+
+    expect(stubState.create).toHaveBeenCalledWith(
+      expect.any(HTMLElement),
+      expect.objectContaining({ contextmenu: false })
+    );
+
+    const openContextMenu = () => {
+      const triggerEl = container.firstElementChild as HTMLElement;
+      fireEvent(
+        triggerEl,
+        new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+      );
+    };
+
+    // Without selection: shows runCurrentStatement / runAll / formatDocument, hides runSelection
+    openContextMenu();
+    expect(await screen.findByRole('menuitem', { name: /运行当前语句/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /运行全部语句/ })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitem', { name: /部分运行/ })).not.toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /更改所有匹配项/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /格式化文档/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /查找与替换/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /剪切/ })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: /复制/ })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: /粘贴/ })).not.toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: /全选/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /命令面板/ })).toBeInTheDocument();
+
+    // Trigger Format Document
+    await userEvent.click(screen.getByRole('menuitem', { name: /格式化文档/ }));
+    expect(onFormat).toHaveBeenCalledTimes(1);
+
+    // Trigger Run All Statements
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /运行全部语句/ }));
+    expect(onExecute).toHaveBeenLastCalledWith({
+      sql: 'SELECT 1 AS a;\nSELECT 2 AS b;',
+      isPartial: false,
+      startLineNumber: 1,
+      startColumn: 1,
+    });
+
+    // Trigger Change All Occurrences
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /更改所有匹配项/ }));
+    expect(stubState.editorInstance.getAction).toHaveBeenCalledWith('editor.action.changeAll');
+
+    // Trigger Find and Replace (scheduled via rAF)
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /查找与替换/ }));
+    await waitFor(() => {
+      expect(stubState.editorInstance.getAction).toHaveBeenCalledWith('actions.find');
+    });
+
+    // Trigger Command Palette (scheduled via rAF)
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /命令面板/ }));
+    await waitFor(() => {
+      expect(stubState.editorInstance.trigger).toHaveBeenCalledWith(
+        'context-menu',
+        'editor.action.quickCommand',
+        null
+      );
+    });
+
+    // Trigger Select All
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /全选/ }));
+    expect(stubState.editorInstance.setSelection).toHaveBeenCalledWith({
+      startLineNumber: 1,
+      startColumn: 1,
+      endLineNumber: 2,
+      endColumn: 15,
+    });
+
+    // With selection: shows 部分运行 + 格式化选中内容, enables 复制 & 剪切
+    act(() => {
+      stubState.setSelectionRange(2, 1, 2, 15);
+    });
+    openContextMenu();
+    expect(await screen.findByRole('menuitem', { name: /部分运行/ })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: /格式化选中内容/ })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('menuitem', { name: /复制/ }));
+    expect(writeText).toHaveBeenCalledWith('SELECT 2 AS b;');
+
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /剪切/ }));
+    expect(writeText).toHaveBeenLastCalledWith('SELECT 2 AS b;');
+    expect(stubState.model.getValue()).toBe('SELECT 1 AS a;\n');
+
+    // Trigger Paste
+    openContextMenu();
+    await userEvent.click(await screen.findByRole('menuitem', { name: /粘贴/ }));
+    await waitFor(() => {
+      expect(readText).toHaveBeenCalledTimes(1);
+    });
+    expect(stubState.model.getValue()).toBe('SELECT 1 AS a;\n FROM orders');
+  });
+
+  it('disables mutating context menu actions when readOnly', async () => {
+    const { container } = render(<SQLEditor value="SELECT 1" readOnly />);
+    act(() => {
+      stubState.setSelectionRange(1, 1, 1, 9);
+    });
+
+    fireEvent(
+      container.firstElementChild as HTMLElement,
+      new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+    );
+
+    expect(await screen.findByRole('menuitem', { name: /复制/ })).not.toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    expect(screen.getByRole('menuitem', { name: /剪切/ })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: /粘贴/ })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.getByRole('menuitem', { name: /格式化选中内容/ })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+    expect(screen.getByRole('menuitem', { name: /更改所有匹配项/ })).toHaveAttribute(
+      'aria-disabled',
+      'true'
+    );
+  });
 });
+

@@ -64,7 +64,32 @@ describe('monacoDuckDBTheme', () => {
     expect(light.colors['editor.foreground']).toMatch(HEX_COLOR_RE);
     expect(dark.colors['editor.background']).toMatch(HEX_COLOR_RE);
 
+    for (const theme of [light, dark]) {
+      for (const key of [
+        'menu.background',
+        'menu.foreground',
+        'menu.selectionBackground',
+        'menu.selectionForeground',
+        'menu.border',
+        'menu.separatorBackground',
+        'quickInput.background',
+        'quickInput.foreground',
+        'quickInputList.focusBackground',
+        'widget.shadow',
+        'widget.border',
+        'input.background',
+        'input.foreground',
+        'input.border',
+        'focusBorder',
+      ]) {
+        expect(theme.colors[key]).toMatch(HEX_COLOR_RE);
+      }
+    }
+
     for (const value of Object.values(light.colors)) {
+      expect(value).toMatch(HEX_COLOR_RE);
+    }
+    for (const value of Object.values(dark.colors)) {
       expect(value).toMatch(HEX_COLOR_RE);
     }
 

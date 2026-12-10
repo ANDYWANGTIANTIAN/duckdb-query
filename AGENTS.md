@@ -15,7 +15,7 @@
 - **多实例轻量约束**：主 SQL 编辑器 `frontend/src/Query/SQLQuery/SQLEditor.tsx` 使用 Monaco Editor 实例，AI 变更对比弹窗 `SQLChangePreviewDialog.tsx`（单实例）使用 `monaco.editor.createDiffEditor({ readOnly: true })`；只读高亮组件 `frontend/src/components/SQLHighlight.tsx`（用于历史/任务/指标卡/表详情 DDL/`ExecutionOverviewView` 等只读预览）**必须使用纯静态 `monaco.editor.colorize()`**，严禁在列表卡片或抽屉中实例化 `monaco.editor.create()`。已彻底移除 CodeMirror 6 依赖。
 - **100% 本地离线**：Monaco Editor 的所有静态资源与 Web Worker 必须由 Vite 本地 `?worker` 打包，**严禁引用任何外部 CDN**（`cdn.jsdelivr.net` / `unpkg.com` / `cdnjs.cloudflare.com` / `monaco-editor/min/vs`），确保审计现场完全断网可用；Tauri CSP 需保留 `worker-src 'self' blob:`。
 - **原生方言与补全**：词法高亮使用 `monacoDuckDBLanguage.ts` 中的轻量 DuckDB 2.0 Monarch 规则，禁止引入过时的 `monaco-sql-languages`；补全必须桥接后端 DuckDB 原生 `sql_auto_complete()`（`POST /api/duckdb/autocomplete`），而非前端正则硬编码。
-- **表概览零扫描与不覆盖红线**：表概览接口（`api/core/services/table_overview_service.py`）仅查询系统目录与存储统计视图，严禁执行 `COUNT(*)` / `SELECT *` / `SUMMARIZE`；左侧单击表名仅选中并展开底部 `TableDetailDrawer`，严禁自动覆盖当前 SQL 编辑区内容。
+- **表概览零扫描与不覆盖红线**：表概览接口（`api/core/services/table_overview_service.py`）仅查询系统目录与存储统计视图，严禁执行 `COUNT(*)` / `SELECT *` / `SUMMARIZE`；左侧单击/双击表名均严禁覆盖或写入当前 SQL 编辑区内容（仅单击选中并展开底部 `TableDetailDrawer`，预览 SQL 须经右键「打开预览 SQL（100 行）」）。
 
 ### CPA 财务数据防失真红线
 - **导入**：经 `api/core/data/ingestion_precision.py` 管控——严禁金额列被推断为 `DOUBLE`（仅允许 `DECIMAL` / `BIGINT`）；科目编码、凭证号、发票号、银行账号、税号、证件号等标识列及长数字串必须强制保留前导零与文本类型（`VARCHAR`）。
@@ -30,16 +30,16 @@
 | 能力域 | 核心实现位置 | 关键特性 |
 |--------|--------------|----------|
 | **DuckDB 原生补全接口** | `api/routers/sql_autocomplete.py`、`api/core/services/sql_autocomplete_service.py` | 只读 `POST /api/duckdb/autocomplete`，安全调用 DuckDB 内置 `sql_auto_complete(?)` 并结合目录元数据返回候选项 |
-| **离线 Monaco 全栈 SQL 渲染** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}`、`frontend/src/components/SQLHighlight.tsx`、`frontend/src/Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步、Parser/Binder 错误波浪线；只读卡片统一 `monaco.editor.colorize()`、AI Diff 统一 `createDiffEditor()`，已零 CodeMirror 依赖 |
+| **离线 Monaco 全栈 SQL 渲染** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}`、`frontend/src/components/SQLHighlight.tsx`、`frontend/src/Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步（含主题联动中英文右键菜单与完整浮层配色）、Parser/Binder 错误波浪线；只读卡片统一 `monaco.editor.colorize()`、AI Diff 统一 `createDiffEditor()`，已零 CodeMirror 依赖 |
 | **补全联调与 VS Code 交互** | `frontend/src/Query/SQLQuery/{monacoDuckDBCompletion.ts,monacoDuckDBFormatter.ts,sqlStatementAtCursor.ts}`、`frontend/src/api/queryApi.ts` | 防抖对接后端补全并融合本地表/列元数据；`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F`（`sql-formatter`）格式化、多光标编辑 |
-| **表详情抽屉、划选/串行执行与列表式运行记录** | `api/core/services/table_overview_service.py`、`frontend/src/Query/DataSourcePanel/{TableItem,TableDetailDrawer}.tsx`、`frontend/src/hooks/useTableOverview.ts`、`frontend/src/Query/SQLQuery/{SQLEditor,SQLToolbar,SQLQueryPanel}.tsx`、`frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView,ResultPanel}.tsx` | 左侧点击表展开底部抽屉（字段/分区/详情，零全表扫描）+ 右侧悬浮复制 SELECT/DDL（不覆盖当前 SQL，脏草稿双击新建 Tab）；支持划选「部分运行」与 `;` 串行多语句执行（遇错/取消停止并映射定位）；默认启用左侧可折叠「运行记录」+ 右侧「结果 \| 日志 \| 概览」视图 |
+| **表详情抽屉、划选/串行执行与列表式运行记录** | `api/core/services/table_overview_service.py`、`frontend/src/Query/DataSourcePanel/{TableItem,TableDetailDrawer,ContextMenu}.tsx`、`frontend/src/hooks/useTableOverview.ts`、`frontend/src/Query/SQLQuery/{SQLEditor,SQLToolbar,SQLQueryPanel}.tsx`、`frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView,ResultPanel}.tsx` | 左侧点击表展开底部抽屉（字段/详情，外部支持分区的库展示分区、DuckDB 隐藏分区 Tab，零全表扫描）+ 右侧悬浮与详情复制默认格式化 SELECT/DDL（单击/双击表均不覆盖当前 SQL，右键「打开预览 SQL」脏草稿新建 Tab）；表右键导出支持 CSV/Parquet/财务级 `.xlsx`；支持划选「部分运行」与 `;` 串行多语句执行（遇错/取消停止并映射定位）；默认启用左侧可折叠「运行记录」+ 右侧「结果 \| 日志 \| 概览」视图 |
 | **财务级 Excel 导出与离线打包** | `api/core/data/financial_excel_export.py`、`api/routers/query_export.py`、`api/routers/async_tasks.py`、`scripts/build-windows-offline.ps1`、`api/scripts/frozen_smoke.py` | `openpyxl` 流式导出（千分位金额、>15 位长编码/标识列强制 `@` 文本、CJK 自适应列宽、1,048,576 行前置拦截、多 Sheet 导出）；Windows x64 断网 NSIS 一键打包与冒烟验证 |
 
 ---
 
 # DuckQuery 项目 AGENT 规则（v4.2 · CPA Workbench）
 
-> **更新时间**：2026-12-09（v4.1 → v4.2：同步工作台左侧底部表详情抽屉、悬停复制 SELECT/DDL、SQL 划选部分运行与 `;` 串行执行、列表式运行记录基线）  
+> **更新时间**：2026-12-09（v4.1 → v4.2：同步工作台左侧底部表详情抽屉、悬停复制格式化 SELECT/DDL、表右键 `.xlsx` 导出、主题联动中英文编辑器右键菜单、SQL 划选部分运行与 `;` 串行执行、列表式运行记录基线）  
 > **适用范围**：全项目（前端、后端、MCP、测试、文档）  
 > **权威性**：本文件为唯一 AGENT 约束来源。  
 > **契约真相表**：`frontend/src/api/*` 在用路径、部署入口与字段语义见 [`docs/API_CONTRACT_FE_BE.md`](docs/API_CONTRACT_FE_BE.md)（与 §8 响应格式互补）。**改 API 时须先更新该表，再改后端与 `frontend/src/api/*`。**  

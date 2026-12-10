@@ -14,6 +14,7 @@ import { TableContextMenu } from './ContextMenu';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import { queueWorkbenchCommand } from '../workbenchCommands';
 import { generateExternalTableReference } from '@/utils/sqlUtils';
+import { buildFormattedTableSelectSQL, formatTableDDL } from '@/utils/sqlFormatter';
 import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
 import { DEFAULT_MAX_QUERY_ROWS } from '@/constants/queryLimits';
 import { APP_CONFIG_QUERY_KEY, type AppConfig } from '@/hooks/useAppConfig';
@@ -60,7 +61,6 @@ interface TableItemButtonProps {
   isInspected?: boolean;
   disabled: boolean;
   onClick: (e: React.MouseEvent) => void;
-  onDoubleClick?: (e: React.MouseEvent) => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
   children: React.ReactNode;
   className?: string;
@@ -137,7 +137,7 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
     const maxRows =
       queryClient?.getQueryData<AppConfig>(APP_CONFIG_QUERY_KEY)?.maxQueryRows ??
       DEFAULT_MAX_QUERY_ROWS;
-    const selectSql = `SELECT * FROM ${qualifiedName} LIMIT ${maxRows};`;
+    const selectSql = buildFormattedTableSelectSQL(qualifiedName, maxRows);
     try {
       await navigator.clipboard.writeText(selectSql);
       setSelectCopied(true);
@@ -168,7 +168,7 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
             staleTime: TABLE_OVERVIEW_STALE_TIME_MS,
           })
         : await fetchTableOverviewQueryFn(table);
-      await navigator.clipboard.writeText(overview.ddl);
+      await navigator.clipboard.writeText(formatTableDDL(overview.ddl));
       setDdlCopied(true);
       window.setTimeout(() => setDdlCopied(false), 1500);
       showSuccessToast(
@@ -261,10 +261,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
     e.stopPropagation();
   }, []);
 
-  const stopDoubleClick = React.useCallback((e: React.MouseEvent) => {
-    e.stopPropagation();
-  }, []);
-
   return (
     <TableContextMenu
       table={table}
@@ -280,11 +276,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
         isInspected={!batchMode && isInspected}
         disabled={disabled}
         onClick={handleClick}
-        onDoubleClick={(event) => {
-          if (disabled || batchMode || (event.target as HTMLElement).closest('button, [role="checkbox"]')) return;
-          event.stopPropagation();
-          handlePreviewSQL();
-        }}
         onKeyDown={handleKeyDown}
         className={getIndentClass(level)}
       >
@@ -323,7 +314,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
               <div
                 className="sm:absolute sm:right-1.5 sm:top-1/2 sm:-translate-y-1/2 z-10 flex shrink-0 items-center gap-0.5 rounded-md border border-border/60 bg-surface/95 px-1 py-0.5 shadow-xs backdrop-blur-xs opacity-100 sm:opacity-0 sm:pointer-events-none transition-opacity group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto"
                 onClick={(e) => e.stopPropagation()}
-                onDoubleClick={stopDoubleClick}
               >
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -331,7 +321,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
                       type="button"
                       disabled={disabled}
                       onClick={handleCopySelectSql}
-                      onDoubleClick={stopDoubleClick}
                       aria-label={t('dataSource.copySelectSql', '复制 SELECT 语句')}
                       title={t('dataSource.copySelectSql', '复制 SELECT 语句')}
                       className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
@@ -354,7 +343,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
                       type="button"
                       disabled={disabled || ddlLoading}
                       onClick={handleCopyDdl}
-                      onDoubleClick={stopDoubleClick}
                       aria-label={t('dataSource.copyDdl', '复制 DDL')}
                       title={t('dataSource.copyDdl', '复制 DDL')}
                       className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
@@ -385,7 +373,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
                           generateExternalTableReference(table).qualifiedName
                         );
                       }}
-                      onDoubleClick={stopDoubleClick}
                       aria-label={t('common.insertTableName')}
                       title={t('common.insertTableName')}
                       className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
@@ -403,7 +390,6 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
                     <button
                       type="button"
                       onClick={handleCopyName}
-                      onDoubleClick={stopDoubleClick}
                       aria-label={t('common.copyTableName', '复制表名')}
                       title={t('common.copyTableName', '复制表名')}
                       className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"

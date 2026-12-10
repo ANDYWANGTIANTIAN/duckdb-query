@@ -34,10 +34,10 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); __resetWorkbenchCommands(); });
 describe.each(legacy)('$label table interactions', ({ table }) => {
-  /** Regression: selected legacy tables had no independent double-click refill. */
-  it('double-click opens one quoted SQL preview, selects once and never executes', async () => {
+  /** 2026-12: double-clicking a table in the sidebar must never write/overwrite SQL editor content; explicit context menu handles preview SQL. */
+  it('double-click selects once without opening SQL preview or executing', async () => {
     const result = row(table); await userEvent.dblClick(result.element);
-    expect(loadSql).toHaveBeenCalledExactlyOnceWith(`SELECT * FROM ${generateExternalTableReference(table).qualifiedName} LIMIT 100;`);
+    expect(loadSql).not.toHaveBeenCalled();
     expect(result.select).toHaveBeenCalledExactlyOnceWith(table); expect(result.preview).not.toHaveBeenCalled(); noExecution();
   });
   it('shares SQL-preview context action and preserves the original data-preview callback', async () => {

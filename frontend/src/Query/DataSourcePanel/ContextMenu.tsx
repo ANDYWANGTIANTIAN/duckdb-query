@@ -37,15 +37,23 @@ import {
   exportQueryResults,
   getExternalTableDetail,
   getQueryExportDownloadUrl,
+  saveQueryExportToPath,
 } from '@/api';
-import { openExternal } from '@/desktop/openExternal';
+import { isTauri, openExternal } from '@/desktop/openExternal';
+import { pickSavePath } from '@/desktop/saveLocal';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import { invalidateDuckDBTables } from '@/hooks/useDuckDBTables';
 import { invalidateDataSources } from '@/hooks/useDataSources';
 import { invalidateTableColumns } from '@/hooks/useTableColumns';
 import { invalidateTableOverview } from '@/hooks/useTableOverview';
 import { invalidateAfterTableDelete } from '@/utils/cacheInvalidation';
-import { showSuccessToast, showErrorToast, showDownloadStartedToast } from '@/utils/toastHelpers';
+import { quoteIdent } from '@/utils/sqlUtils';
+import {
+  showSuccessToast,
+  showErrorToast,
+  showDownloadStartedToast,
+  showSavedToToast,
+} from '@/utils/toastHelpers';
 
 /**
  * TableContextMenu 组件
@@ -152,20 +160,53 @@ export const TableContextMenu: React.FC<TableContextMenuProps> = ({
 
   const [isExporting, setIsExporting] = React.useState(false);
 
-  const handleExport = async (format: 'csv' | 'parquet') => {
+  const extractApiErrorCode = (err: unknown): string | undefined => {
+    if (!err || typeof err !== 'object') return undefined;
+    const candidate = err as { code?: unknown; messageCode?: unknown };
+    if (typeof candidate.code === 'string' && candidate.code) return candidate.code;
+    if (typeof candidate.messageCode === 'string' && candidate.messageCode) {
+      return candidate.messageCode;
+    }
+    return undefined;
+  };
+
+  const handleExport = async (format: 'csv' | 'parquet' | 'xlsx') => {
     if (isExporting) return;
     setIsExporting(true);
     try {
+      const sql = `SELECT * FROM ${quoteIdent(table.name, 'duckdb')}`;
+      const sheetName = format === 'xlsx' ? table.name.slice(0, 100) : undefined;
+      let targetPath: string | null = null;
+      if (isTauri()) {
+        targetPath = await pickSavePath(`${table.name}.${format}`);
+        if (!targetPath) return;
+      }
       const result = await exportQueryResults({
-        sql: `SELECT * FROM "${table.name}"`,
+        sql,
         format,
+        ...(sheetName ? { sheet_name: sheetName } : {}),
       });
+      if (targetPath) {
+        await saveQueryExportToPath(result.file_id, { targetPath });
+        showSavedToToast(t, targetPath);
+        return;
+      }
       // 传表名做友好下载文件名(否则浏览器下到的是 query_export.csv)
       const base = getQueryExportDownloadUrl(result.download_url);
       const url = `${base}${base.includes('?') ? '&' : '?'}filename=${encodeURIComponent(table.name)}`;
       openExternal(url);
       showDownloadStartedToast(t, `${table.name}.${format}`);
     } catch (error) {
+      if (extractApiErrorCode(error) === 'XLSX_ROW_LIMIT_EXCEEDED') {
+        toast.error(
+          t(
+            'query.result.xlsxRowLimitExceeded',
+            '单表超过 Excel 最大行数限制（1,048,576 行），请改用 CSV 或 Parquet 格式导出'
+          ),
+          { duration: 9000 }
+        );
+        return;
+      }
       showErrorToast(
         t,
         error as Error,
@@ -269,7 +310,7 @@ export const TableContextMenu: React.FC<TableContextMenuProps> = ({
             </ContextMenuItem>
           )}
 
-          {/* 导出 - 仅 DuckDB 表（服务端 COPY，支持 CSV / Parquet） */}
+          {/* 导出 - 仅 DuckDB 表（支持 CSV / Parquet / 财务级 Excel） */}
           {!isExternal && (
             <ContextMenuSub>
               <ContextMenuSubTrigger>
@@ -282,6 +323,9 @@ export const TableContextMenu: React.FC<TableContextMenuProps> = ({
                 </ContextMenuItem>
                 <ContextMenuItem disabled={isExporting} onClick={() => handleExport('parquet')}>
                   Parquet
+                </ContextMenuItem>
+                <ContextMenuItem disabled={isExporting} onClick={() => handleExport('xlsx')}>
+                  {t('dataSource.exportFormatXlsx', 'Excel (.xlsx)')}
                 </ContextMenuItem>
               </ContextMenuSubContent>
             </ContextMenuSub>

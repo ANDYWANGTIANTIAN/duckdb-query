@@ -3,12 +3,31 @@
  * 基于本地离线打包的 Monaco Editor 实现 DuckDB 2.0 语法高亮、错误波浪线诊断与 VS Code 交互。
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Play } from 'lucide-react';
+import {
+  CheckSquare,
+  ClipboardPaste,
+  Copy,
+  Play,
+  PlayCircle,
+  ReplaceAll,
+  Scissors,
+  Search,
+  Terminal,
+  Wand2,
+} from 'lucide-react';
 import type * as Monaco from 'monaco-editor/editor/editor.api';
 
 import { Button } from '@/components/ui/button';
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuShortcut,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu';
 import { cn } from '@/lib/utils';
 import { applyMonacoDiagnostic, type SQLErrorDiagnostic } from './monacoDiagnostics';
 import {
@@ -97,6 +116,22 @@ export interface SQLEditorProps {
   apiRef?: React.MutableRefObject<SQLEditorApi | null>;
 }
 
+function isSelectionNonEmpty(
+  selection:
+    | (Partial<Monaco.IRange> & { isEmpty?: () => boolean })
+    | null
+    | undefined
+): boolean {
+  if (!selection) return false;
+  if (typeof selection.isEmpty === 'function') {
+    return !selection.isEmpty();
+  }
+  return (
+    selection.startLineNumber !== selection.endLineNumber ||
+    selection.startColumn !== selection.endColumn
+  );
+}
+
 function buildEditorOptions(params: {
   fill: boolean;
   readOnly: boolean;
@@ -107,6 +142,7 @@ function buildEditorOptions(params: {
     language: DUCKDB_MONACO_LANGUAGE_ID,
     theme,
     readOnly,
+    contextmenu: false,
     automaticLayout: true,
     fontFamily: resolveEditorFontFamily(),
     fontSize: 13,
@@ -184,6 +220,14 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   const isApplyingExternalValueRef = useRef(false);
   const lastSelectionKeyRef = useRef('');
   const syncSelectionRef = useRef<() => void>(() => {});
+  const runExecuteRef = useRef<() => void>(() => {});
+  const runFormatRef = useRef<() => void>(() => {});
+  const getSelectionRequestRef = useRef<() => SQLExecuteRequest | null>(() => null);
+  const menuActionTriggeredRef = useRef(false);
+  const [contextMenuState, setContextMenuState] = useState({
+    hasSelection: false,
+    hasContent: false,
+  });
   const [floatingRun, setFloatingRun] = useState<{
     request: SQLExecuteRequest;
     top: number;
@@ -259,6 +303,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
             ? (range) => model.getValueInRange(range as Monaco.IRange)
             : undefined,
       });
+    getSelectionRequestRef.current = getSelectionRequest;
 
     const syncSelectionState = () => {
       const selection = editor.getSelection?.();
@@ -320,6 +365,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       });
       onExecuteRef.current?.(request);
     };
+    runExecuteRef.current = runExecute;
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyCode.F8, runExecute);
@@ -364,7 +410,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     const runFormat = () => {
       if (readOnlyRef.current) return;
       const selection = editor.getSelection?.();
-      if (selection && !selection.isEmpty()) {
+      if (selection && isSelectionNonEmpty(selection)) {
         void editor.getAction?.('editor.action.formatSelection')?.run();
         return;
       }
@@ -374,6 +420,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       }
       void editor.getAction?.('editor.action.formatDocument')?.run();
     };
+    runFormatRef.current = runFormat;
     if (monaco.KeyMod?.Shift && monaco.KeyMod?.Alt && monaco.KeyCode?.KeyF) {
       editor.addCommand(
         monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF,
@@ -442,6 +489,9 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       scrollDisposable?.dispose?.();
       sizeDisposable?.dispose();
       changeDisposable.dispose();
+      runExecuteRef.current = () => {};
+      runFormatRef.current = () => {};
+      getSelectionRequestRef.current = () => null;
       if (apiRef) {
         apiRef.current = null;
       }
@@ -518,6 +568,26 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     syncSelectionRef.current();
   }, [readOnly, fill]);
 
+  const handleContextMenuOpenChange = useCallback((open: boolean) => {
+    if (!open) return;
+    const editor = editorRef.current;
+    const model = modelRef.current;
+    const selection = editor?.getSelection?.();
+    const hasSelection = isSelectionNonEmpty(selection);
+    const hasContent = Boolean((model?.getValue?.() ?? value).trim());
+    setContextMenuState({ hasSelection, hasContent });
+  }, [value]);
+
+  const markMenuAction = () => {
+    menuActionTriggeredRef.current = true;
+  };
+
+  const isMacPlatform =
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const modKeyLabel = isMacPlatform ? '⌘' : 'Ctrl+';
+  const formatShortcutLabel = isMacPlatform ? '⇧⌥F' : 'Shift+Alt+F';
+
   const floatingRunButton = floatingRun && !readOnly && onExecute ? (
     <div
       className="pointer-events-auto absolute z-20"
@@ -550,17 +620,13 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     </span>
   ) : null;
 
-  if (fill) {
-    return (
-      <div className={cn('relative h-full min-h-0 overflow-hidden bg-background', className)}>
-        <div ref={containerRef} className="h-full w-full" />
-        {floatingRunButton}
-        {placeholderOverlay}
-      </div>
-    );
-  }
-
-  return (
+  const editorSurface = fill ? (
+    <div className={cn('relative h-full min-h-0 overflow-hidden bg-background', className)}>
+      <div ref={containerRef} className="h-full w-full" />
+      {floatingRunButton}
+      {placeholderOverlay}
+    </div>
+  ) : (
     <div
       className={cn(
         'relative border border-border rounded-md overflow-hidden',
@@ -587,6 +653,274 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       {floatingRunButton}
       {placeholderOverlay}
     </div>
+  );
+
+  return (
+    <ContextMenu onOpenChange={handleContextMenuOpenChange}>
+      <ContextMenuTrigger asChild>{editorSurface}</ContextMenuTrigger>
+      <ContextMenuContent
+        className="w-60"
+        onCloseAutoFocus={(event) => {
+          if (menuActionTriggeredRef.current) {
+            event.preventDefault();
+            menuActionTriggeredRef.current = false;
+          }
+        }}
+      >
+        {onExecute && (
+          <>
+            {contextMenuState.hasSelection && (
+              <ContextMenuItem
+                onSelect={() => {
+                  markMenuAction();
+                  const req = getSelectionRequestRef.current();
+                  if (req) {
+                    onExecuteRef.current?.(req);
+                  }
+                }}
+              >
+                <Play className="mr-2 h-4 w-4 text-primary" />
+                <span>{t('query.sql.runSelection', '部分运行')}</span>
+              </ContextMenuItem>
+            )}
+            <ContextMenuItem
+              disabled={!contextMenuState.hasContent}
+              onSelect={() => {
+                markMenuAction();
+                runExecuteRef.current();
+              }}
+            >
+              <Play className="mr-2 h-4 w-4" />
+              <span>{t('query.sql.runCurrentStatement', '运行当前语句')}</span>
+              <ContextMenuShortcut>
+                {isMacPlatform ? '⌘↵' : 'Ctrl+Enter'}
+              </ContextMenuShortcut>
+            </ContextMenuItem>
+            <ContextMenuItem
+              disabled={!contextMenuState.hasContent}
+              onSelect={() => {
+                markMenuAction();
+                onExecuteRef.current?.({
+                  sql: modelRef.current?.getValue() ?? value,
+                  isPartial: false,
+                  startLineNumber: 1,
+                  startColumn: 1,
+                });
+              }}
+            >
+              <PlayCircle className="mr-2 h-4 w-4" />
+              <span>{t('query.sql.runAll', '运行全部语句')}</span>
+            </ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
+
+        <ContextMenuItem
+          disabled={readOnly || !contextMenuState.hasContent}
+          onSelect={() => {
+            markMenuAction();
+            const activeEditor = editorRef.current;
+            if (!activeEditor) return;
+            activeEditor.focus?.();
+            void activeEditor.getAction?.('editor.action.changeAll')?.run();
+          }}
+        >
+          <ReplaceAll className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.changeAllOccurrences', '更改所有匹配项')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}F2`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          disabled={readOnly || !contextMenuState.hasContent}
+          onSelect={() => {
+            markMenuAction();
+            runFormatRef.current();
+            editorRef.current?.focus?.();
+          }}
+        >
+          <Wand2 className="mr-2 h-4 w-4" />
+          <span>
+            {contextMenuState.hasSelection
+              ? t('query.sql.contextMenu.formatSelection', '格式化选中内容')
+              : t('query.sql.contextMenu.formatDocument', '格式化文档')}
+          </span>
+          <ContextMenuShortcut>{formatShortcutLabel}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          onSelect={() => {
+            markMenuAction();
+            const runFind = () => {
+              const activeEditor = editorRef.current;
+              if (!activeEditor) return;
+              activeEditor.focus?.();
+              void activeEditor.getAction?.('actions.find')?.run();
+            };
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(runFind);
+            } else {
+              runFind();
+            }
+          }}
+        >
+          <Search className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.find', '查找与替换')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}F`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuSeparator />
+
+        <ContextMenuItem
+          disabled={readOnly || !contextMenuState.hasSelection}
+          onSelect={() => {
+            markMenuAction();
+            const activeEditor = editorRef.current;
+            const activeModel = modelRef.current;
+            if (!activeEditor || !activeModel || readOnlyRef.current) return;
+            const selection = activeEditor.getSelection?.();
+            if (!isSelectionNonEmpty(selection) || !selection) return;
+            const selectedText = activeModel.getValueInRange?.(selection) ?? '';
+            if (selectedText) {
+              void navigator.clipboard?.writeText?.(selectedText)?.catch?.(() => {});
+            }
+            activeEditor.executeEdits?.('context-menu-cut', [
+              {
+                range: selection,
+                text: '',
+                forceMoveMarkers: true,
+              },
+            ]);
+            activeEditor.focus?.();
+          }}
+        >
+          <Scissors className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.cut', '剪切')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}X`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          disabled={!contextMenuState.hasSelection}
+          onSelect={() => {
+            markMenuAction();
+            const activeEditor = editorRef.current;
+            const activeModel = modelRef.current;
+            if (!activeEditor || !activeModel) return;
+            const selection = activeEditor.getSelection?.();
+            if (!isSelectionNonEmpty(selection) || !selection) return;
+            const selectedText = activeModel.getValueInRange?.(selection) ?? '';
+            if (selectedText) {
+              void navigator.clipboard?.writeText?.(selectedText)?.catch?.(() => {});
+            }
+            activeEditor.focus?.();
+          }}
+        >
+          <Copy className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.copy', '复制')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}C`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          disabled={readOnly}
+          onSelect={() => {
+            markMenuAction();
+            const activeEditor = editorRef.current;
+            const activeModel = modelRef.current;
+            if (!activeEditor || !activeModel || readOnlyRef.current) return;
+            const readClipboard = navigator.clipboard?.readText;
+            if (typeof readClipboard === 'function') {
+              void readClipboard
+                .call(navigator.clipboard)
+                .then((text) => {
+                  if (!text || readOnlyRef.current) return;
+                  const selection = activeEditor.getSelection?.();
+                  const monacoApi = monacoRef.current;
+                  const lastLine = activeModel.getLineCount();
+                  const lastColumn = activeModel.getLineMaxColumn(lastLine);
+                  const fallbackRange = monacoApi
+                    ? new monacoApi.Range(lastLine, lastColumn, lastLine, lastColumn)
+                    : {
+                        startLineNumber: lastLine,
+                        startColumn: lastColumn,
+                        endLineNumber: lastLine,
+                        endColumn: lastColumn,
+                      };
+                  activeEditor.executeEdits?.('context-menu-paste', [
+                    {
+                      range: selection ?? fallbackRange,
+                      text,
+                      forceMoveMarkers: true,
+                    },
+                  ]);
+                  activeEditor.focus?.();
+                })
+                .catch(() => {
+                  activeEditor.focus?.();
+                  activeEditor.trigger?.(
+                    'context-menu',
+                    'editor.action.clipboardPasteAction',
+                    null
+                  );
+                });
+            } else {
+              activeEditor.focus?.();
+              activeEditor.trigger?.(
+                'context-menu',
+                'editor.action.clipboardPasteAction',
+                null
+              );
+            }
+          }}
+        >
+          <ClipboardPaste className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.paste', '粘贴')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}V`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuItem
+          disabled={!contextMenuState.hasContent}
+          onSelect={() => {
+            markMenuAction();
+            const activeEditor = editorRef.current;
+            const activeModel = modelRef.current;
+            if (!activeEditor || !activeModel) return;
+            const fullRange = activeModel.getFullModelRange?.();
+            if (fullRange && typeof activeEditor.setSelection === 'function') {
+              activeEditor.setSelection(fullRange as unknown as Monaco.ISelection);
+            } else {
+              void activeEditor.getAction?.('editor.action.selectAll')?.run();
+            }
+            activeEditor.focus?.();
+          }}
+        >
+          <CheckSquare className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.selectAll', '全选')}</span>
+          <ContextMenuShortcut>{`${modKeyLabel}A`}</ContextMenuShortcut>
+        </ContextMenuItem>
+
+        <ContextMenuSeparator />
+
+        <ContextMenuItem
+          onSelect={() => {
+            markMenuAction();
+            const openPalette = () => {
+              const activeEditor = editorRef.current;
+              if (!activeEditor) return;
+              activeEditor.focus?.();
+              activeEditor.trigger?.('context-menu', 'editor.action.quickCommand', null);
+            };
+            if (typeof requestAnimationFrame === 'function') {
+              requestAnimationFrame(openPalette);
+            } else {
+              openPalette();
+            }
+          }}
+        >
+          <Terminal className="mr-2 h-4 w-4" />
+          <span>{t('query.sql.contextMenu.commandPalette', '命令面板')}</span>
+          <ContextMenuShortcut>F1</ContextMenuShortcut>
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 };
 
