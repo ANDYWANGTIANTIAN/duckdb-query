@@ -29,6 +29,10 @@ import {
   ContextMenuTrigger,
 } from '@/components/ui/context-menu';
 import { cn } from '@/lib/utils';
+import {
+  buildChinesePunctuationDecorations,
+  findChinesePunctuationIssues,
+} from './monacoChinesePunctuation';
 import { applyMonacoDiagnostic, type SQLErrorDiagnostic } from './monacoDiagnostics';
 import {
   clearModelCompletionContext,
@@ -36,7 +40,11 @@ import {
   type MonacoCompletionColumnMeta,
 } from './monacoDuckDBCompletion';
 import { DUCKDB_MONACO_LANGUAGE_ID } from './monacoDuckDBLanguage';
-import { resolveEditorFontFamily, syncMonacoTheme } from './monacoDuckDBTheme';
+import {
+  resolveCssTokenHex,
+  resolveEditorFontFamily,
+  syncMonacoTheme,
+} from './monacoDuckDBTheme';
 import { ensureMonacoFontsSynced } from './monacoFontSync';
 import { getMonaco } from './monacoSetup';
 import {
@@ -187,6 +195,15 @@ function buildEditorOptions(params: {
     acceptSuggestionOnEnter: 'on',
     tabCompletion: 'on',
     wordBasedSuggestions: 'off',
+    // DuckDB SQL 将 "..." 词法归类为 identifier；禁用 Monaco 内置 unicodeHighlight，
+    // 由 monacoChinesePunctuation 统一控制误用标点高亮，避免 "" 包裹的中文符号被误框选。
+    unicodeHighlight: {
+      ambiguousCharacters: false,
+      invisibleCharacters: false,
+      nonBasicASCII: false,
+      includeComments: false,
+      includeStrings: false,
+    },
   };
 }
 
@@ -221,9 +238,12 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
   const modelRef = useRef<Monaco.editor.ITextModel | null>(null);
   const monacoRef = useRef<ReturnType<typeof getMonaco> | null>(null);
+  const decorationsCollectionRef = useRef<Monaco.editor.IEditorDecorationsCollection | null>(null);
+  const legacyDecorationIdsRef = useRef<string[]>([]);
   const isApplyingExternalValueRef = useRef(false);
   const lastSelectionKeyRef = useRef('');
   const syncSelectionRef = useRef<() => void>(() => {});
+  const syncPunctuationRef = useRef<() => void>(() => {});
   const runExecuteRef = useRef<() => void>(() => {});
   const runFormatRef = useRef<() => void>(() => {});
   const getSelectionRequestRef = useRef<() => SQLExecuteRequest | null>(() => null);
@@ -262,6 +282,11 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   useEffect(() => {
     readOnlyRef.current = readOnly;
   }, [readOnly]);
+
+  const tRef = useRef(t);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   const placeholderText =
     placeholder ||
@@ -304,6 +329,38 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
 
     modelRef.current = model;
     editorRef.current = editor;
+    decorationsCollectionRef.current = editor.createDecorationsCollection?.([]) ?? null;
+
+    const syncChinesePunctuation = () => {
+      const issues = findChinesePunctuationIssues(model.getValue());
+      const overviewColor = resolveCssTokenHex(
+        '--warning',
+        getSqlEditorIsDarkMode() ? '40.6 72.1% 47.8%' : '40.1 100% 30.2%'
+      );
+      const decorations = buildChinesePunctuationDecorations(monaco, issues, {
+        overviewColor,
+        formatHover: (issue) =>
+          tRef.current(
+            'query.sql.fullwidthPunctuationHover',
+            '检测到中文/全角符号「{{char}}」({{codepoint}})，请替换为英文符号「{{suggested}}」',
+            {
+              char: issue.char,
+              codepoint: issue.codepoint,
+              suggested: issue.suggested,
+            }
+          ),
+      });
+      if (decorationsCollectionRef.current) {
+        decorationsCollectionRef.current.set(decorations);
+      } else if (typeof editor.deltaDecorations === 'function') {
+        legacyDecorationIdsRef.current = editor.deltaDecorations(
+          legacyDecorationIdsRef.current,
+          decorations
+        );
+      }
+    };
+    syncPunctuationRef.current = syncChinesePunctuation;
+    syncChinesePunctuation();
 
     const getSelectionRequest = (): SQLExecuteRequest | null =>
       extractSelectionSql({
@@ -440,6 +497,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     }
 
     const changeDisposable = editor.onDidChangeModelContent(() => {
+      syncPunctuationRef.current();
       if (isApplyingExternalValueRef.current) {
         return;
       }
@@ -496,6 +554,10 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     return () => {
       disposeFontSync();
       clearModelCompletionContext(model);
+      decorationsCollectionRef.current?.clear?.();
+      decorationsCollectionRef.current = null;
+      legacyDecorationIdsRef.current = [];
+      syncPunctuationRef.current = () => {};
       actionDisposables.forEach((d) => d?.dispose?.());
       selectionDisposable?.dispose?.();
       scrollDisposable?.dispose?.();
@@ -559,12 +621,13 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     applyMonacoDiagnostic(monaco, model, diagnostic);
   }, [diagnostic, value]);
 
-  // 同步主题变化（亮/暗双主题 CSS 变量联动）
+  // 同步主题变化（亮/暗双主题 CSS 变量联动）与中文标点高亮提示语言
   useEffect(() => {
     const monaco = monacoRef.current;
     if (!monaco) return;
     syncMonacoTheme(monaco, isDarkMode);
-  }, [isDarkMode]);
+    syncPunctuationRef.current();
+  }, [isDarkMode, t, value]);
 
   // 同步只读与 fill 布局模式
   useEffect(() => {

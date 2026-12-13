@@ -432,3 +432,28 @@ def test_validation_errors_and_limit_bounds(sample_tables):
     limited_data = limited_resp.json()["data"]
     assert len(limited_data["items"]) <= 3
     assert limited_data["total"] == len(limited_data["items"])
+
+
+def test_quoted_chinese_column_completion_suppresses_keywords_and_operators(
+    sample_tables, ensure_native_autocomplete_installed
+):
+    """2026-12-13: typing inside double quotes must suggest quoted identifiers without operators/keywords."""
+    del sample_tables, ensure_native_autocomplete_installed
+
+    for sql, expected_col in (
+        ('SELECT "', '"科目编码"'),
+        ('SELECT "借', '"借方发生额"'),
+        ('SELECT "科目编码", "', '"借方发生额"'),
+    ):
+        resp = _post_autocomplete(sql)
+        assert resp.status_code == 200
+        items = resp.json()["data"]["items"]
+        assert not any(
+            item.get("suggestion_type") in ("keyword", "scalar_function", "table_function")
+            or item["suggestion"] in ("!", "!=", "!~", "!~*")
+            for item in items
+        )
+        matched = next((item for item in items if item["suggestion"] == expected_col), None)
+        assert matched is not None
+        assert matched["suggestion_start"] == sql.rindex('"')
+

@@ -1,7 +1,7 @@
 /** Tests for list-style ExecutionRecordsList + 结果/日志/概览 tabs in ResultPanel. */
 import React from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ResultTabEntry } from '@/types/queryWorkspace';
 import { ResultPanel, type ResultPanelProps } from '../ResultPanel';
@@ -97,6 +97,7 @@ let clipboardWriteText: ReturnType<typeof vi.fn>;
 
 beforeEach(() => {
   vi.clearAllMocks();
+  window.localStorage.clear();
   clipboardWriteText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, 'clipboard', {
     value: { writeText: clipboardWriteText },
@@ -246,5 +247,176 @@ describe('ResultPanel execution records list layout', () => {
     expect(screen.queryByRole('button', { name: 'AI 解释并修复' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'repair local engine' })).not.toBeInTheDocument();
     expect(screen.getByTestId('result-toolbar')).toBeDisabled();
+  });
+
+  it('supports inline rename, Escape cancel, search & overview display of custom name (2026-12-13)', () => {
+    const onRenameResultTab = vi.fn();
+    const record = makeRecord({
+      id: 'rec-rename',
+      customName: '应收账款核对',
+      query: { sql: 'SELECT * FROM ar_ledger', source: { type: 'duckdb' } },
+    });
+    const otherRecord = makeRecord({
+      id: 'rec-other',
+      startedAt: 1_700_000_000_001,
+      query: { sql: 'SELECT * FROM ap_ledger', source: { type: 'duckdb' } },
+    });
+
+    mountPanel({
+      resultTabs: [record, otherRecord],
+      activeResultTabId: 'rec-rename',
+      onRenameResultTab,
+    });
+
+    // Shows customName and matches search by customName
+    expect(screen.getByTestId('execution-records-list')).toHaveTextContent('应收账款核对');
+    const search = screen.getByPlaceholderText('请输入SQL详情/备注');
+    fireEvent.change(search, { target: { value: '应收账款' } });
+    expect(screen.getAllByTestId('execution-record-item').map((el) => el.getAttribute('data-record-id'))).toEqual([
+      'rec-rename',
+    ]);
+    fireEvent.change(search, { target: { value: '' } });
+
+    // Overview displays custom record name
+    fireEvent.click(screen.getByRole('tab', { name: '概览' }));
+    expect(screen.getByTestId('execution-overview-view')).toHaveTextContent('应收账款核对');
+
+    const getRenameTargetRow = () => {
+      const target = screen
+        .getAllByTestId('execution-record-item')
+        .find((el) => el.getAttribute('data-record-id') === 'rec-rename');
+      expect(target).toBeDefined();
+      return target!;
+    };
+
+    // Escape cancels without calling onRenameResultTab
+    fireEvent.click(within(getRenameTargetRow()).getByRole('button', { name: '重命名' }));
+    const input = screen.getByRole('textbox', { name: '重命名' });
+    fireEvent.change(input, { target: { value: '临时名称' } });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onRenameResultTab).not.toHaveBeenCalled();
+
+    // Enter commits new name
+    fireEvent.click(within(getRenameTargetRow()).getByRole('button', { name: '重命名' }));
+    const input2 = screen.getByRole('textbox', { name: '重命名' });
+    fireEvent.change(input2, { target: { value: '货币资金明细' } });
+    fireEvent.keyDown(input2, { key: 'Enter' });
+    expect(onRenameResultTab).toHaveBeenCalledWith('rec-rename', '货币资金明细');
+  });
+
+  it('supports resizing run history sidebar width via drag, keyboard, and double-click reset (2026-12-13)', () => {
+    const record = makeRecord({ id: 'rec-w' });
+    mountPanel({
+      resultTabs: [record],
+      activeResultTabId: 'rec-w',
+    });
+
+    const aside = screen.getByTestId('execution-records-list');
+    const handle = screen.getByTestId('execution-records-resize-handle');
+    expect(aside).toHaveStyle({ width: '240px' });
+
+    // Drag wider
+    fireEvent.mouseDown(handle, { clientX: 240 });
+    fireEvent.mouseMove(document, { clientX: 340 });
+    fireEvent.mouseUp(document);
+
+    expect(aside).toHaveStyle({ width: '340px' });
+    expect(window.localStorage.getItem('duckquery.executionRecordsWidth')).toBe('340');
+
+    // Clamps to min width (180px)
+    fireEvent.mouseDown(handle, { clientX: 340 });
+    fireEvent.mouseMove(document, { clientX: 50 });
+    fireEvent.mouseUp(document);
+    expect(aside).toHaveStyle({ width: '180px' });
+
+    // Keyboard resize & double-click reset
+    fireEvent.keyDown(handle, { key: 'ArrowRight' });
+    expect(aside).toHaveStyle({ width: '196px' });
+    fireEvent.doubleClick(handle);
+    expect(aside).toHaveStyle({ width: '240px' });
+    expect(window.localStorage.getItem('duckquery.executionRecordsWidth')).toBe('240');
+  });
+
+  it('displays Chinese/fullwidth punctuation hint in ResultPanel error view (2026-12-13)', () => {
+    const err = Object.assign(
+      new Error('Query execution failed: Binder Error: Referenced column "aaa，bbb" not found'),
+      {
+        details: {
+          fullwidth_punctuation: [
+            { char: '，', codepoint: 'U+FF0C', suggested: ',', line: 1, column: 11, end_column: 12 },
+          ],
+        },
+      }
+    );
+    const errorRecord = makeRecord({
+      id: 'rec-punct-err',
+      status: 'error',
+      query: { sql: 'SELECT aaa，bbb FROM ledger', source: { type: 'duckdb' } },
+      result: {
+        data: null,
+        columns: null,
+        loading: false,
+        error: err,
+        execTime: 10,
+      },
+    });
+
+    mountPanel({
+      resultTabs: [errorRecord],
+      activeResultTabId: 'rec-punct-err',
+    });
+
+    expect(screen.getByTestId('fullwidth-punctuation-hint')).toHaveTextContent(
+      '检测到疑似误用的中文/全角符号「，」（第 1 行第 11 列），建议替换为英文符号「,」'
+    );
+  });
+
+  it('localizes DuckDB errors to Chinese while preserving raw error details across result, log, and overview views (2026-12-13)', () => {
+    const err = Object.assign(
+      new Error('Query execution failed: Binder Error: Referenced column "aaa，bbb" not found'),
+      {
+        details: {
+          fullwidth_punctuation: [
+            { char: '，', codepoint: 'U+FF0C', suggested: ',', line: 1, column: 11, end_column: 12 },
+          ],
+        },
+      }
+    );
+    const errorRecord = makeRecord({
+      id: 'rec-loc-err',
+      status: 'error',
+      query: { sql: 'SELECT aaa，bbb FROM ledger', source: { type: 'duckdb' } },
+      result: {
+        data: null,
+        columns: null,
+        loading: false,
+        error: err,
+        execTime: 10,
+      },
+    });
+
+    mountPanel({
+      resultTabs: [errorRecord],
+      activeResultTabId: 'rec-loc-err',
+    });
+
+    expect(screen.getByTestId('sql-error-category')).toHaveTextContent('字段不存在');
+    expect(screen.getByTestId('localized-sql-error')).toHaveTextContent('找不到字段「aaa，bbb」');
+    expect(screen.getByTestId('sql-error-hint')).toBeInTheDocument();
+    expect(screen.getByTestId('raw-sql-error')).toHaveTextContent(
+      'Query execution failed: Binder Error: Referenced column "aaa，bbb" not found'
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '日志' }));
+    const logView = screen.getByTestId('execution-log-view');
+    expect(logView).toHaveTextContent('字段不存在');
+    expect(logView).toHaveTextContent('找不到字段「aaa，bbb」');
+    expect(logView).toHaveTextContent('Binder Error: Referenced column "aaa，bbb" not found');
+
+    fireEvent.click(screen.getByRole('tab', { name: '概览' }));
+    const overviewView = screen.getByTestId('execution-overview-view');
+    expect(overviewView).toHaveTextContent('字段不存在');
+    expect(overviewView).toHaveTextContent('找不到字段「aaa，bbb」');
+    expect(overviewView).toHaveTextContent('Binder Error: Referenced column "aaa，bbb" not found');
   });
 });

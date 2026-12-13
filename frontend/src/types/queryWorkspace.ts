@@ -57,6 +57,8 @@ export interface ExecutionBatchInfo {
 export interface ResultTabEntry {
   id: string;
   label: string;
+  /** 用户自定义重命名名称；存在时优先展示并用于导出 Sheet 名称 */
+  customName?: string;
   /** 自动编号结果 Tab 的序号；存在时标签在渲染期按当前语言翻译（结果_N / Result_N） */
   labelSeq?: number;
   query: LastQuery;

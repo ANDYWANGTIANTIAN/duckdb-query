@@ -8,6 +8,7 @@ import {
   deriveSingleResultSlotLabel,
   MAX_RESULT_TABS,
   pickAdjacentActiveTabId,
+  renameResultTab,
   toggleResultTabPin,
 } from '../resultTabUtils';
 import type { ResultTabEntry } from '@/types/queryWorkspace';
@@ -95,5 +96,15 @@ describe('resultTabUtils', () => {
     // 再次切换取消固定，回到未固定组
     const back = toggleResultTabPin(next, 'c');
     expect(back.find((t) => t.id === 'c')?.pinned).toBe(false);
+  });
+
+  it('renames a tab, trims whitespace, and resets to default when empty', () => {
+    const tabs = [makeTab('a', '结果_1'), makeTab('b', '结果_2')];
+    const renamed = renameResultTab(tabs, 'a', '  期末余额核对  ');
+    expect(renamed[0].customName).toBe('期末余额核对');
+    expect(renamed[1].customName).toBeUndefined();
+
+    const reset = renameResultTab(renamed, 'a', '   ');
+    expect(reset[0].customName).toBeUndefined();
   });
 });

@@ -12,16 +12,18 @@ import {
   saveQueryExportToPath,
   toAttachDatabasesPayload,
   runAgent,
+  type ApiError,
   type ExcelSheetExportSpec,
   type PushdownInfo,
 } from '@/api';
 import {
   showErrorToast,
   showSavedToToast,
-  cleanErrorMessage,
   showDownloadStartedToast,
 } from '@/utils/toastHelpers';
 import { parseDuckDbErrorSuggestion } from '@/utils/sqlErrorHelper';
+import { localizeSqlError } from '@/utils/sqlErrorLocalizer';
+import { findChinesePunctuationIssues } from '@/Query/SQLQuery/monacoChinesePunctuation';
 import { openExternal, isTauri } from '@/desktop/openExternal';
 import { pickSavePath } from '@/desktop/saveLocal';
 import { Button } from '@/components/ui/button';
@@ -55,11 +57,41 @@ import { cn } from '@/lib/utils';
 import { MetricCards } from './MetricCards';
 import { PushdownStatus } from '@/Query/components/PushdownStatus';
 import {
+  DEFAULT_EXECUTION_RECORDS_WIDTH,
   ExecutionRecordsList,
   type ActiveExecutionRecord,
 } from './ExecutionRecordsList';
 import { ExecutionLogView } from './ExecutionLogView';
 import { ExecutionOverviewView } from './ExecutionOverviewView';
+
+const MIN_RECORDS_WIDTH = 180;
+const MAX_RECORDS_WIDTH = 560;
+const RECORDS_WIDTH_STORAGE_KEY = 'duckquery.executionRecordsWidth';
+
+function loadStoredRecordsWidth(): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return DEFAULT_EXECUTION_RECORDS_WIDTH;
+    }
+    const raw = window.localStorage.getItem(RECORDS_WIDTH_STORAGE_KEY);
+    if (!raw) return DEFAULT_EXECUTION_RECORDS_WIDTH;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return DEFAULT_EXECUTION_RECORDS_WIDTH;
+    return Math.min(MAX_RECORDS_WIDTH, Math.max(MIN_RECORDS_WIDTH, Math.round(parsed)));
+  } catch {
+    return DEFAULT_EXECUTION_RECORDS_WIDTH;
+  }
+}
+
+function persistRecordsWidth(width: number): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(RECORDS_WIDTH_STORAGE_KEY, String(width));
+    }
+  } catch {
+    /* ignore storage write failures */
+  }
+}
 
 export interface ResultPanelProps {
   pushdown?: PushdownInfo | null;
@@ -101,6 +133,7 @@ export interface ResultPanelProps {
   onCloseResultTabsToLeft?: (id: string) => void;
   onCloseResultTabsToRight?: (id: string) => void;
   onTogglePinResultTab?: (id: string) => void;
+  onRenameResultTab?: (id: string, name: string) => void;
   onClearUnpinnedResultTabs?: () => void;
   /** 未开启保留时的单槽标题 */
   singleResultSlotLabel?: string;
@@ -148,6 +181,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   onCloseResultTabsToLeft: _onCloseResultTabsToLeft,
   onCloseResultTabsToRight: _onCloseResultTabsToRight,
   onTogglePinResultTab,
+  onRenameResultTab,
   onClearUnpinnedResultTabs,
   singleResultSlotLabel,
   onDrilldown,
@@ -167,10 +201,98 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   const [gridColumns, setGridColumns] = useState<DataGridColumnInfo[]>([]);
   const dataGridRef = useRef<DataGridApi>(null);
   const gridApisRef = useRef<Map<string, DataGridApi>>(new Map());
+  const listLayoutRef = useRef<HTMLDivElement>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   const [resultView, setResultView] = useState<'table' | 'chart' | 'metrics'>('table');
   const [recordsCollapsed, setRecordsCollapsed] = useState(false);
+  const [recordsWidth, setRecordsWidth] = useState<number>(() => loadStoredRecordsWidth());
   const [activeDetailTab, setActiveDetailTab] = useState<'result' | 'log' | 'overview'>('result');
+
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+  }, []);
+
+  const getMaxRecordsWidth = useCallback(() => {
+    const containerWidth = listLayoutRef.current?.getBoundingClientRect().width ?? 0;
+    if (containerWidth <= 0) {
+      return MAX_RECORDS_WIDTH;
+    }
+    return Math.min(
+      MAX_RECORDS_WIDTH,
+      Math.max(MIN_RECORDS_WIDTH, Math.floor(containerWidth * 0.6))
+    );
+  }, []);
+
+  const handleStartRecordsResize = useCallback(
+    (event: React.MouseEvent) => {
+      event.preventDefault();
+      resizeCleanupRef.current?.();
+
+      const startX = event.clientX;
+      const startWidth = recordsWidth;
+      const maxAllowed = getMaxRecordsWidth();
+      let latestWidth = startWidth;
+      const previousCursor = document.body.style.cursor;
+      const previousUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const handleMouseMove = (moveEvent: MouseEvent) => {
+        const delta = moveEvent.clientX - startX;
+        latestWidth = Math.min(maxAllowed, Math.max(MIN_RECORDS_WIDTH, Math.round(startWidth + delta)));
+        setRecordsWidth(latestWidth);
+      };
+
+      const cleanup = () => {
+        document.removeEventListener('mousemove', handleMouseMove);
+        document.removeEventListener('mouseup', handleMouseUp);
+        document.body.style.cursor = previousCursor;
+        document.body.style.userSelect = previousUserSelect;
+        resizeCleanupRef.current = null;
+      };
+
+      const handleMouseUp = () => {
+        cleanup();
+        persistRecordsWidth(latestWidth);
+      };
+
+      resizeCleanupRef.current = cleanup;
+      document.addEventListener('mousemove', handleMouseMove);
+      document.addEventListener('mouseup', handleMouseUp);
+    },
+    [getMaxRecordsWidth, recordsWidth]
+  );
+
+  const handleResetRecordsWidth = useCallback(() => {
+    setRecordsWidth(DEFAULT_EXECUTION_RECORDS_WIDTH);
+    persistRecordsWidth(DEFAULT_EXECUTION_RECORDS_WIDTH);
+  }, []);
+
+  const handleRecordsResizeKeyDown = useCallback(
+    (event: React.KeyboardEvent) => {
+      const maxAllowed = getMaxRecordsWidth();
+      if (event.key === 'ArrowLeft') {
+        event.preventDefault();
+        setRecordsWidth((prev) => {
+          const next = Math.max(MIN_RECORDS_WIDTH, prev - 16);
+          persistRecordsWidth(next);
+          return next;
+        });
+      } else if (event.key === 'ArrowRight') {
+        event.preventDefault();
+        setRecordsWidth((prev) => {
+          const next = Math.min(maxAllowed, prev + 16);
+          persistRecordsWidth(next);
+          return next;
+        });
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        handleResetRecordsWidth();
+      }
+    },
+    [getMaxRecordsWidth, handleResetRecordsWidth]
+  );
 
   const activeTab = React.useMemo(
     () => resultTabs.find((tab) => tab.id === activeResultTabId) ?? null,
@@ -352,7 +474,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       }
       const defaultFileName = format === 'xlsx' ? 'query_result.xlsx' : 'query_result.parquet';
       const sheetName = format === 'xlsx'
-        ? (useMultiTabGrids ? activeTab?.label : singleResultSlotLabel) || 'Result'
+        ? (useMultiTabGrids ? (activeTab?.customName || activeTab?.label) : singleResultSlotLabel) || 'Result'
         : undefined;
       try {
         // 桌面:先让用户经原生存盘对话框选路径,再服务端导出并直写过去
@@ -406,6 +528,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       useMultiTabGrids,
       activeTab?.query.sql,
       activeTab?.query.baseSql,
+      activeTab?.customName,
       activeTab?.label,
       singleResultSlotLabel,
       currentSQL,
@@ -437,9 +560,10 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       .map((tab) => {
         const tabSql = (tab.query.baseSql ?? tab.query.sql)?.trim() ?? '';
         const sheetLabel =
-          tab.labelSeq !== undefined
+          tab.customName ||
+          (tab.labelSeq !== undefined
             ? t('query.result.tabLabel', { defaultValue: '结果_{{n}}', n: tab.labelSeq })
-            : tab.label || tab.id;
+            : tab.label || tab.id);
         return {
           sheet_name: sheetLabel,
           sql: tabSql,
@@ -601,7 +725,50 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   );
 
   const renderErrorPanel = (targetError: Error) => {
+    const localizedError = localizeSqlError(targetError, {
+      language: i18n?.language,
+      t,
+    });
     const suggestion = parseDuckDbErrorSuggestion(targetError.message);
+    const rawFullwidthDetails = (targetError as ApiError | undefined)?.details
+      ?.fullwidth_punctuation;
+    const firstBackendPunct =
+      Array.isArray(rawFullwidthDetails) &&
+      rawFullwidthDetails.length > 0 &&
+      typeof rawFullwidthDetails[0] === 'object' &&
+      rawFullwidthDetails[0] !== null
+        ? (rawFullwidthDetails[0] as {
+            char?: unknown;
+            suggested?: unknown;
+            line?: unknown;
+            column?: unknown;
+          })
+        : null;
+    const fallbackPunct =
+      !firstBackendPunct && effectiveSQL
+        ? findChinesePunctuationIssues(effectiveSQL)[0]
+        : undefined;
+    const punctuationHint =
+      firstBackendPunct &&
+      typeof firstBackendPunct.char === 'string' &&
+      typeof firstBackendPunct.suggested === 'string' &&
+      typeof firstBackendPunct.line === 'number' &&
+      typeof firstBackendPunct.column === 'number'
+        ? {
+            char: firstBackendPunct.char,
+            suggested: firstBackendPunct.suggested,
+            line: firstBackendPunct.line,
+            column: firstBackendPunct.column,
+          }
+        : fallbackPunct
+          ? {
+              char: fallbackPunct.char,
+              suggested: fallbackPunct.suggested,
+              line: fallbackPunct.line,
+              column: fallbackPunct.column,
+            }
+          : null;
+
     const runAiFix = async () => {
       setAiFixing(true);
       try {
@@ -629,14 +796,59 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       <div className="flex h-full items-center justify-center bg-background">
         <div className="flex max-w-lg flex-col items-center gap-3 px-4 text-center text-destructive">
           <AlertCircle className="h-10 w-10" />
-          <span className="font-medium">{t('query.result.error', '查询失败')}</span>
-          <span className="text-sm text-muted-foreground">{cleanErrorMessage(targetError.message)}</span>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="font-medium">{t('query.result.error', '查询失败')}</span>
+            {localizedError.category && (
+              <span
+                data-testid="sql-error-category"
+                className="rounded border border-error/30 bg-error/10 px-1.5 py-0.5 text-xs font-medium text-error"
+              >
+                {localizedError.category}
+              </span>
+            )}
+          </div>
+          <span
+            data-testid="localized-sql-error"
+            className="text-sm font-medium text-foreground"
+          >
+            {localizedError.summary}
+          </span>
+          {localizedError.hint && (
+            <span data-testid="sql-error-hint" className="text-xs text-muted-foreground">
+              {localizedError.hint}
+            </span>
+          )}
+          {punctuationHint && (
+            <span className="text-sm text-warning" data-testid="fullwidth-punctuation-hint">
+              {t('query.sql.fullwidthPunctuationErrorHint', {
+                char: punctuationHint.char,
+                suggested: punctuationHint.suggested,
+                line: punctuationHint.line,
+                column: punctuationHint.column,
+                defaultValue:
+                  '检测到疑似误用的中文/全角符号「{{char}}」（第 {{line}} 行第 {{column}} 列），建议替换为英文符号「{{suggested}}」',
+              })}
+            </span>
+          )}
           {suggestion && (
             <span className="text-sm text-warning">
               {t('query.result.didYouMean', '你是不是想找：{{names}}？', {
                 names: suggestion.candidates.map((c) => `"${c}"`).join(', '),
               })}
             </span>
+          )}
+          {localizedError.matched && localizedError.rawMessage !== localizedError.summary && (
+            <details className="w-full max-w-md text-left">
+              <summary className="cursor-pointer select-none text-center text-xs text-muted-foreground hover:text-foreground">
+                {t('query.result.rawErrorDetails', '查看原始报错详情')}
+              </summary>
+              <pre
+                data-testid="raw-sql-error"
+                className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-border bg-muted/40 p-2 font-mono text-xs text-muted-foreground"
+              >
+                {localizedError.rawMessage}
+              </pre>
+            </details>
           )}
           {aiEnabled && effectiveSQL && effectiveSource?.type !== 'quack' && (
             <Button variant="outline" size="sm" disabled={aiFixing} onClick={runAiFix}>
@@ -680,20 +892,42 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
       !activeTab?.result.error;
 
     return (
-      <div className={`flex h-full min-h-0 ${isFullscreen ? 'fixed inset-0 z-50 bg-background' : ''} ${className}`}>
+      <div
+        ref={listLayoutRef}
+        className={`flex h-full min-h-0 ${isFullscreen ? 'fixed inset-0 z-50 bg-background' : ''} ${className}`}
+      >
         <ExecutionRecordsList
           records={resultTabs}
           activeRecordId={activeResultTabId}
           activeExecution={activeExecution}
           collapsed={recordsCollapsed}
+          width={recordsWidth}
           onToggleCollapse={() => setRecordsCollapsed((prev) => !prev)}
           onSelectRecord={onSelectResultTab}
           onCloseRecord={onCloseResultTab}
           onCloseOtherRecords={onCloseOtherResultTabs}
           onTogglePinRecord={onTogglePinResultTab}
+          onRenameRecord={onRenameResultTab}
           onRefreshRecord={onRefreshTab}
           onClearUnpinned={onClearUnpinnedResultTabs}
         />
+
+        {!recordsCollapsed && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('query.result.records.resizeWidth', '调整运行记录宽度')}
+            aria-valuenow={recordsWidth}
+            aria-valuemin={MIN_RECORDS_WIDTH}
+            aria-valuemax={MAX_RECORDS_WIDTH}
+            tabIndex={0}
+            data-testid="execution-records-resize-handle"
+            onMouseDown={handleStartRecordsResize}
+            onDoubleClick={handleResetRecordsWidth}
+            onKeyDown={handleRecordsResizeKeyDown}
+            className="w-1 shrink-0 cursor-col-resize bg-border transition-colors hover:bg-primary focus-visible:bg-primary focus-visible:outline-hidden"
+          />
+        )}
 
         <div className="flex min-w-0 flex-1 flex-col min-h-0">
           <div className="flex min-h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/30 px-2">

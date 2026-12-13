@@ -431,4 +431,150 @@ describe('monacoDuckDBCompletion', () => {
     expect(parenRes.suggestions[0].insertText).toBe('str_split');
     expect(parenRes.suggestions[0].insertTextRules).toBeUndefined();
   });
+
+  it('consumes auto-closed trailing double quote and filters operators/keywords inside quotes (2026-12-13)', async () => {
+    const { monacoApi, getProvider } = createMockMonaco();
+    // Simulate Monaco autoClosingQuotes: typing `"` creates `""` with caret at column 9 (between quotes)
+    const model = createFakeModel('SELECT ""');
+    setModelCompletionContext(model, {
+      tables: ['科目余额表'],
+      columnDetails: {
+        科目余额表: [
+          { name: '业务域', type: 'VARCHAR' },
+          { name: '科目编码', type: 'VARCHAR' },
+        ],
+      },
+      defaultTable: '科目余额表',
+      enableRemoteAutocomplete: true,
+    });
+
+    const fetcher = vi.fn().mockResolvedValue({
+      items: [
+        {
+          suggestion: '!',
+          suggestion_start: 8,
+          suggestion_type: 'keyword',
+          extra_char: '',
+        },
+        {
+          suggestion: '!=',
+          suggestion_start: 8,
+          suggestion_type: null,
+          extra_char: '',
+        },
+        {
+          suggestion: '"业务域"',
+          suggestion_start: 7,
+          suggestion_type: 'column',
+          extra_char: '',
+          table_name: '科目余额表',
+          data_type: 'VARCHAR',
+        },
+      ],
+      total: 3,
+      cursor_offset: 8,
+      available: true,
+    });
+
+    registerDuckDBCompletionProvider(monacoApi as never, {
+      fetcher: fetcher as never,
+      debounceMs: 0,
+    });
+
+    const res = await getProvider().provideCompletionItems(
+      model,
+      { lineNumber: 1, column: 9 }, // between the two quotes of `""`
+      { triggerKind: 1, triggerCharacter: '"' },
+      createCancellationToken()
+    );
+
+    expect(res.suggestions.some((s) => s.insertText === '!' || s.insertText === '!=')).toBe(false);
+    const bizDomain = res.suggestions.find((s) => s.insertText === '"业务域"');
+    expect(bizDomain).toBeDefined();
+    // Range spans from opening quote (col 8) past auto-closed quote (col 10) -> no duplicate trailing `"`
+    expect(bizDomain?.range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 8,
+      endLineNumber: 1,
+      endColumn: 10,
+    });
+
+    // Partial typed inside auto-closed quotes (`SELECT "业|"`) also consumes trailing `"`
+    model.setText('SELECT "业"');
+    const partialRes = await getProvider().provideCompletionItems(
+      model,
+      { lineNumber: 1, column: 10 },
+      { triggerKind: 0 },
+      createCancellationToken()
+    );
+    const partialItem = partialRes.suggestions.find((s) => s.insertText === '"业务域"');
+    expect(partialItem?.range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 8,
+      endLineNumber: 1,
+      endColumn: 11,
+    });
+
+    // Caret right BEFORE an existing quoted column (`SELECT |"业务域"`) must NOT consume its opening `"`
+    model.setText('SELECT "业务域"');
+    const beforeQuoteRes = await getProvider().provideCompletionItems(
+      model,
+      { lineNumber: 1, column: 8 },
+      { triggerKind: 0 },
+      createCancellationToken()
+    );
+    for (const s of beforeQuoteRes.suggestions) {
+      expect((s.range as { endColumn: number }).endColumn).toBe(8);
+    }
+
+    // Local fallback when remote fails also consumes auto-closed trailing `"` and suppresses keywords
+    const offlineHarness = createMockMonaco();
+    registerDuckDBCompletionProvider(offlineHarness.monacoApi as never, {
+      fetcher: vi.fn().mockRejectedValue(new Error('offline')) as never,
+      debounceMs: 0,
+    });
+    const offlineModel = createFakeModel('SELECT "" FROM "科目余额表"');
+    setModelCompletionContext(offlineModel, {
+      tables: ['科目余额表'],
+      columnDetails: {
+        科目余额表: [{ name: '业务域', type: 'VARCHAR' }],
+      },
+      defaultTable: '科目余额表',
+      enableRemoteAutocomplete: true,
+    });
+    const offlineRes = await offlineHarness.getProvider().provideCompletionItems(
+      offlineModel,
+      { lineNumber: 1, column: 9 },
+      { triggerKind: 1, triggerCharacter: '"' },
+      createCancellationToken()
+    );
+    expect(offlineRes.suggestions.some((s) => s.kind === 17)).toBe(false);
+    const offlineBiz = offlineRes.suggestions.find((s) => s.insertText === '"业务域"');
+    expect(offlineBiz?.range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 8,
+      endLineNumber: 1,
+      endColumn: 10,
+    });
+
+    // Already-closed identifier (`SELECT "业务域"|`) must NOT treat closing `"` as open quote
+    offlineModel.setText('SELECT "业务域", ');
+    const afterClosedRes = await offlineHarness.getProvider().provideCompletionItems(
+      offlineModel,
+      { lineNumber: 1, column: 15 },
+      { triggerKind: 0 },
+      createCancellationToken()
+    );
+    expect(afterClosedRes.suggestions.some((s) => s.kind === 17)).toBe(true);
+    const afterClosedCol = afterClosedRes.suggestions.find((s) => s.insertText === '"业务域"');
+    expect(afterClosedCol?.range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 15,
+      endLineNumber: 1,
+      endColumn: 15,
+    });
+
+    clearModelCompletionContext(model);
+    clearModelCompletionContext(offlineModel);
+  });
 });

@@ -116,16 +116,29 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function isInsideCommentOrSingleQuote(linePrefix: string): boolean {
+type LineQuoteState = {
+  inCommentOrSingleQuote: boolean;
+  inOpenDoubleQuote: boolean;
+  openDoubleQuoteStart: number;
+};
+
+function scanLineQuoteState(linePrefix: string): LineQuoteState {
   let inSingle = false;
   let inDouble = false;
+  let openDoubleQuoteStart = -1;
+
   for (let i = 0; i < linePrefix.length; i += 1) {
     const ch = linePrefix[i];
-    if (!inSingle && !inDouble && ch === '-' && linePrefix[i + 1] === '-') {
-      return true;
+    const next = linePrefix[i + 1];
+    if (!inSingle && !inDouble && ch === '-' && next === '-') {
+      return {
+        inCommentOrSingleQuote: true,
+        inOpenDoubleQuote: false,
+        openDoubleQuoteStart: -1,
+      };
     }
     if (!inDouble && ch === "'") {
-      if (inSingle && linePrefix[i + 1] === "'") {
+      if (inSingle && next === "'") {
         i += 1;
         continue;
       }
@@ -133,14 +146,25 @@ function isInsideCommentOrSingleQuote(linePrefix: string): boolean {
       continue;
     }
     if (!inSingle && ch === '"') {
-      if (inDouble && linePrefix[i + 1] === '"') {
+      if (inDouble && next === '"') {
         i += 1;
         continue;
       }
-      inDouble = !inDouble;
+      if (inDouble) {
+        inDouble = false;
+        openDoubleQuoteStart = -1;
+      } else {
+        inDouble = true;
+        openDoubleQuoteStart = i;
+      }
     }
   }
-  return inSingle;
+
+  return {
+    inCommentOrSingleQuote: inSingle,
+    inOpenDoubleQuote: inDouble,
+    openDoubleQuoteStart,
+  };
 }
 
 type LocalLineTokenContext = {
@@ -150,46 +174,40 @@ type LocalLineTokenContext = {
   replaceStartColumn: number;
 };
 
-function parseLocalLineContext(linePrefix: string): LocalLineTokenContext {
-  const quotedMatch = linePrefix.match(
-    /(?:((?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*")(?:\.(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*"))*)\.)?("(?:""|[^"])*)$/
+function parseQualifiersBeforeDot(prefixBeforeToken: string): string[] {
+  const qualifierMatch = prefixBeforeToken.match(
+    /((?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*")(?:\.(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*"))*)\.$/
   );
-  if (quotedMatch) {
-    const qualifierChain = quotedMatch[1] ?? '';
-    const partialRaw = quotedMatch[2] ?? '';
-    const qualifiers = qualifierChain
-      ? qualifierChain.split('.').map((part) => unquoteIdentifier(part))
-      : [];
+  if (!qualifierMatch?.[1]) {
+    return [];
+  }
+  const parts = qualifierMatch[1].match(/"(?:""|[^"])*"|[^.]+/g) ?? [];
+  return parts.map((part) => unquoteIdentifier(part));
+}
+
+function parseLocalLineContext(
+  linePrefix: string,
+  quoteState: LineQuoteState = scanLineQuoteState(linePrefix)
+): LocalLineTokenContext {
+  if (quoteState.inOpenDoubleQuote && quoteState.openDoubleQuoteStart >= 0) {
+    const beforeQuote = linePrefix.slice(0, quoteState.openDoubleQuoteStart);
+    const partialRaw = linePrefix.slice(quoteState.openDoubleQuoteStart);
     return {
-      qualifiers,
+      qualifiers: parseQualifiersBeforeDot(beforeQuote),
       partial: partialRaw.slice(1).replace(/""/g, '"'),
       quotedPartial: true,
-      replaceStartColumn: linePrefix.length - partialRaw.length + 1,
+      replaceStartColumn: quoteState.openDoubleQuoteStart + 1,
     };
   }
 
-  const plainMatch = linePrefix.match(
-    /(?:((?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*")(?:\.(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_\u0080-\uFFFF$]*|"(?:""|[^"])*"))*)\.)?([A-Za-z0-9_\u0080-\uFFFF$]*)$/
-  );
-  if (plainMatch) {
-    const qualifierChain = plainMatch[1] ?? '';
-    const partial = plainMatch[2] ?? '';
-    const qualifiers = qualifierChain
-      ? qualifierChain.split('.').map((part) => unquoteIdentifier(part))
-      : [];
-    return {
-      qualifiers,
-      partial,
-      quotedPartial: false,
-      replaceStartColumn: linePrefix.length - partial.length + 1,
-    };
-  }
-
+  const plainMatch = linePrefix.match(/([A-Za-z0-9_\u0080-\uFFFF$]*)$/);
+  const partial = plainMatch?.[1] ?? '';
+  const beforePartial = linePrefix.slice(0, linePrefix.length - partial.length);
   return {
-    qualifiers: [],
-    partial: '',
+    qualifiers: parseQualifiersBeforeDot(beforePartial),
+    partial,
     quotedPartial: false,
-    replaceStartColumn: linePrefix.length + 1,
+    replaceStartColumn: linePrefix.length - partial.length + 1,
   };
 }
 
@@ -315,16 +333,11 @@ function buildBackendCompletionItem(
   index: number,
   cursorOffset: number,
   localIndex: LocalMetadataIndex,
-  nextCharInLine: string
+  nextCharInLine: string,
+  quoteState: LineQuoteState
 ): Monaco.languages.CompletionItem {
   const clampedStart = Math.max(0, Math.min(item.suggestion_start ?? cursorOffset, cursorOffset));
   const startPos = model.getPositionAt(clampedStart);
-  const range = new monacoApi.Range(
-    startPos.lineNumber,
-    startPos.column,
-    position.lineNumber,
-    position.column
-  );
 
   const kind = mapSuggestionKind(monacoApi, item.suggestion_type);
   const rawName = unquoteIdentifier(item.suggestion);
@@ -391,9 +404,40 @@ function buildBackendCompletionItem(
   ) {
     insertText = `${item.suggestion} `;
   } else if (item.extra_char === '.' && nextCharInLine !== '.') {
-    insertText = `${item.suggestion}.`;
+    const baseText =
+      quoteState.inOpenDoubleQuote &&
+      startPos.lineNumber === position.lineNumber &&
+      startPos.column === quoteState.openDoubleQuoteStart + 1 &&
+      !(item.suggestion.startsWith('"') && item.suggestion.endsWith('"'))
+        ? formatLocalIdentifier(rawName, true)
+        : item.suggestion;
+    insertText = `${baseText}.`;
     command = { id: 'editor.action.triggerSuggest', title: 'Trigger Suggest' };
+  } else if (
+    quoteState.inOpenDoubleQuote &&
+    startPos.lineNumber === position.lineNumber &&
+    startPos.column === quoteState.openDoubleQuoteStart + 1 &&
+    !insertTextRules &&
+    item.suggestion_type !== 'keyword' &&
+    item.suggestion_type !== 'scalar_function' &&
+    item.suggestion_type !== 'table_function' &&
+    !(insertText.startsWith('"') && insertText.endsWith('"'))
+  ) {
+    insertText = formatLocalIdentifier(rawName, true);
   }
+
+  const closesDoubleQuote =
+    quoteState.inOpenDoubleQuote &&
+    (insertText.endsWith('"') || (item.extra_char === '.' && insertText.endsWith('".')));
+  const endColumn =
+    closesDoubleQuote && nextCharInLine === '"' ? position.column + 1 : position.column;
+
+  const range = new monacoApi.Range(
+    startPos.lineNumber,
+    startPos.column,
+    position.lineNumber,
+    endColumn
+  );
 
   return {
     label: detail ? { label: item.suggestion, description: detail } : item.suggestion,
@@ -402,7 +446,7 @@ function buildBackendCompletionItem(
     documentation: buildColumnsDocumentation(columns),
     insertText,
     insertTextRules,
-    filterText: item.suggestion,
+    filterText: insertText,
     sortText: `0_${String(index).padStart(4, '0')}`,
     range,
     ...(command ? { command } : {}),
@@ -423,17 +467,26 @@ function buildLocalFallbackSuggestions(
   localIndex: LocalMetadataIndex,
   includeStaticSyntaxFallback: boolean,
   seenKeys: Set<string>,
-  nextCharInLine: string
+  nextCharInLine: string,
+  quoteState: LineQuoteState
 ): Monaco.languages.CompletionItem[] {
   if (!ctx && !includeStaticSyntaxFallback) {
     return [];
   }
-  if (isInsideCommentOrSingleQuote(linePrefix)) {
+  if (quoteState.inCommentOrSingleQuote) {
     return [];
   }
 
-  const parsed = parseLocalLineContext(linePrefix);
-  const range = new monacoApi.Range(
+  const parsed = parseLocalLineContext(linePrefix, quoteState);
+  const quotedEndColumn =
+    parsed.quotedPartial && nextCharInLine === '"' ? position.column + 1 : position.column;
+  const quotedRange = new monacoApi.Range(
+    position.lineNumber,
+    parsed.replaceStartColumn,
+    position.lineNumber,
+    quotedEndColumn
+  );
+  const unquotedRange = new monacoApi.Range(
     position.lineNumber,
     parsed.replaceStartColumn,
     position.lineNumber,
@@ -450,9 +503,13 @@ function buildLocalFallbackSuggestions(
     const dedupeKey = `${rawKey.toLowerCase()}::${kind}`;
     if (seenKeys.has(dedupeKey)) return;
     seenKeys.add(dedupeKey);
+    const useQuotedRange =
+      parsed.quotedPartial &&
+      typeof item.insertText === 'string' &&
+      item.insertText.endsWith('"');
     suggestions.push({
       ...item,
-      range,
+      range: useQuotedRange ? quotedRange : unquotedRange,
       sortText: `1_${String(seq).padStart(4, '0')}`,
     });
     seq += 1;
@@ -557,8 +614,8 @@ function buildLocalFallbackSuggestions(
     }
   }
 
-  // 3. 后端不可达/远端模式时的关键字与内置函数本地兜底
-  if (includeStaticSyntaxFallback) {
+  // 3. 后端不可达/远端模式时的关键字与内置函数本地兜底（双引号标识符内不提示关键字/函数）
+  if (includeStaticSyntaxFallback && !parsed.quotedPartial) {
     for (const kw of DUCKDB_KEYWORDS) {
       if (!matchesPrefix(kw, parsed.partial)) continue;
       pushUnique(kw, monacoApi.languages.CompletionItemKind.Keyword, {
@@ -627,20 +684,22 @@ export function registerDuckDBCompletionProvider(
       const lineContent = model.getLineContent(position.lineNumber);
       const linePrefix = lineContent.slice(0, position.column - 1);
       const nextCharInLine = lineContent.slice(position.column - 1, position.column);
+      const quoteState = scanLineQuoteState(linePrefix);
       const enableRemote = ctx?.enableRemoteAutocomplete !== false;
       const localIndex = buildLocalMetadataIndex(ctx);
 
       let backendResponse: SQLAutocompleteResponse | null = null;
       let remoteFailed = !enableRemote;
 
-      if (enableRemote && !isInsideCommentOrSingleQuote(linePrefix)) {
+      if (enableRemote && !quoteState.inCommentOrSingleQuote) {
         cancelPendingForModel(model);
 
         const triggerKindInvoke = monacoApi.languages.CompletionTriggerKind.Invoke;
         const shouldBypassDebounce =
           debounceMs <= 0 ||
           context.triggerKind === triggerKindInvoke ||
-          context.triggerCharacter === '.';
+          context.triggerCharacter === '.' ||
+          context.triggerCharacter === '"';
 
         const pendingState: PendingModelRequest = {};
         pendingRequestsByModel.set(model, pendingState);
@@ -701,6 +760,17 @@ export function registerDuckDBCompletionProvider(
       if (backendResponse && Array.isArray(backendResponse.items)) {
         const cursorOffset = model.getOffsetAt(position);
         backendResponse.items.forEach((item, index) => {
+          if (quoteState.inOpenDoubleQuote) {
+            if (
+              item.suggestion_type === 'keyword' ||
+              item.suggestion_type === 'scalar_function' ||
+              item.suggestion_type === 'table_function' ||
+              (!item.suggestion_type &&
+                !/[A-Za-z0-9_\u0080-\uFFFF]/.test(unquoteIdentifier(item.suggestion)))
+            ) {
+              return;
+            }
+          }
           const built = buildBackendCompletionItem(
             monacoApi,
             model,
@@ -709,7 +779,8 @@ export function registerDuckDBCompletionProvider(
             index,
             cursorOffset,
             localIndex,
-            nextCharInLine
+            nextCharInLine,
+            quoteState
           );
           const rawKey = unquoteIdentifier(item.suggestion).toLowerCase();
           seenKeys.add(`${rawKey}::${built.kind}`);
@@ -725,7 +796,8 @@ export function registerDuckDBCompletionProvider(
         localIndex,
         remoteFailed,
         seenKeys,
-        nextCharInLine
+        nextCharInLine,
+        quoteState
       );
       suggestions.push(...fallbackSuggestions);
 

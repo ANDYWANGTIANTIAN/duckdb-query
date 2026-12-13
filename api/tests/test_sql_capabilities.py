@@ -219,3 +219,84 @@ def test_parentheses_do_not_authorize_side_effects(sql):
     assert not is_read_only_sql(sql)
     with pytest.raises(APIValidationError):
         assert_no_dangerous_write(sql, None)
+
+
+@pytest.mark.parametrize(
+    "sql,expected_fragment,expected_kind",
+    [
+        (
+            'SELECT "业务域"" ,"" FROM "Knot"',
+            "unterminated double-quoted identifier",
+            "unterminated_double_quote",
+        ),
+        (
+            "SELECT 'abc’ FROM t",
+            "Chinese/fullwidth punctuation",
+            "fullwidth_punctuation",
+        ),
+        (
+            "“SELECT” 1",
+            "Chinese/fullwidth punctuation",
+            "fullwidth_punctuation",
+        ),
+        (
+            "SELEC * FROM t",
+            "unrecognized statement starter",
+            "unrecognized_statement_starter",
+        ),
+        (
+            "SELECT 1; SELECT 2",
+            "Multiple SQL statements",
+            "multiple_statements",
+        ),
+    ],
+)
+def test_syntax_and_punctuation_errors_report_clear_reason(
+    sql, expected_fragment, expected_kind
+):
+    """2026-12-13: syntax and Chinese punctuation mistakes must not report 'Only queries...'."""
+    with pytest.raises(APIValidationError) as exc_info:
+        assert_no_dangerous_write(sql, None)
+    assert "Only queries and direct CREATE TABLE" not in exc_info.value.message
+    assert expected_fragment in exc_info.value.message
+    assert exc_info.value.details.get("error_kind") == expected_kind
+
+
+def test_execute_endpoint_reports_punctuation_and_syntax_details():
+    """2026-12-13: /api/duckdb/execute returns actionable hints for Chinese punctuation and unclosed quotes."""
+    from fastapi.testclient import TestClient
+    from core.database.duckdb_engine import with_duckdb_connection
+    from main import app
+
+    with with_duckdb_connection() as con:
+        con.execute('CREATE OR REPLACE TABLE "t_punct_diag" ("aaa" INT, "bbb" INT)')
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        try:
+            comma_resp = client.post(
+                "/api/duckdb/execute",
+                json={"sql": "SELECT aaa，bbb FROM t_punct_diag", "is_preview": True},
+            )
+            assert comma_resp.status_code == 500
+            comma_body = comma_resp.json()
+            assert comma_body["success"] is False
+            assert "Chinese/fullwidth punctuation" in comma_body["error"]["message"]
+            assert comma_body["error"]["details"]["fullwidth_punctuation"][0]["char"] == "，"
+            assert comma_body["error"]["details"]["sql_location"] is not None
+
+            quote_resp = client.post(
+                "/api/duckdb/execute",
+                json={"sql": 'SELECT "业务域"" ,"" FROM "t_punct_diag"', "is_preview": True},
+            )
+            assert quote_resp.status_code == 400
+            quote_body = quote_resp.json()
+            assert quote_body["success"] is False
+            assert quote_body["error"]["code"] == "VALIDATION_ERROR"
+            assert "Only queries and direct CREATE TABLE" not in quote_body["error"]["message"]
+            assert "unterminated double-quoted identifier" in quote_body["error"]["message"]
+            assert quote_body["error"]["details"]["error_kind"] == "unterminated_double_quote"
+            assert quote_body["error"]["details"]["sql_location"] is not None
+        finally:
+            with with_duckdb_connection() as con:
+                con.execute('DROP TABLE IF EXISTS "t_punct_diag"')
+

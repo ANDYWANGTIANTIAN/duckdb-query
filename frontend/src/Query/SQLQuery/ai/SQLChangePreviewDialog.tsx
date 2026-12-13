@@ -54,6 +54,13 @@ export function SQLChangePreviewDialog({
       fontFamily,
       fontSize,
       padding: { top: 8, bottom: 8 },
+      unicodeHighlight: {
+        ambiguousCharacters: false,
+        invisibleCharacters: false,
+        nonBasicASCII: false,
+        includeComments: false,
+        includeStrings: false,
+      },
     });
 
     const disposeFontSync = ensureMonacoFontsSynced(monaco, {

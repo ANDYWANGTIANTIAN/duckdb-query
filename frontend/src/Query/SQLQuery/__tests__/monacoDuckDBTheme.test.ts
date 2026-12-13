@@ -82,6 +82,8 @@ describe('monacoDuckDBTheme', () => {
         'input.foreground',
         'input.border',
         'focusBorder',
+        'editorUnicodeHighlight.border',
+        'editorUnicodeHighlight.background',
       ]) {
         expect(theme.colors[key]).toMatch(HEX_COLOR_RE);
       }

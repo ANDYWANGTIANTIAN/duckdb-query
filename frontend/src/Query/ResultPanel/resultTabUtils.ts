@@ -44,6 +44,18 @@ export function toggleResultTabPin(
   ];
 }
 
+/** 重命名结果/运行记录；空白输入恢复默认名称 */
+export function renameResultTab(
+  tabs: ResultTabEntry[],
+  tabId: string,
+  name: string
+): ResultTabEntry[] {
+  const trimmed = name.trim();
+  return tabs.map((t) =>
+    t.id === tabId ? { ...t, customName: trimmed || undefined } : t
+  );
+}
+
 export function closeResultTab(
   tabs: ResultTabEntry[],
   tabId: string

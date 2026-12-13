@@ -3,7 +3,8 @@ import { useTranslation } from 'react-i18next';
 import { Check, CheckCircle2, Copy, Loader2, XCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import type { ResultTabEntry } from '@/types/queryWorkspace';
-import { cleanErrorMessage, showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
+import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
+import { localizeSqlError } from '@/utils/sqlErrorLocalizer';
 import {
   formatRecordDuration,
   formatRecordTimestamp,
@@ -19,7 +20,7 @@ export const ExecutionLogView: React.FC<ExecutionLogViewProps> = ({
   record,
   activeExecution = null,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const [copied, setCopied] = useState(false);
 
   const isRunning = Boolean((!record && activeExecution) || record?.result.loading);
@@ -150,16 +151,37 @@ export const ExecutionLogView: React.FC<ExecutionLogViewProps> = ({
 
       {/* 日志内容区 */}
       <div className="min-h-0 flex-1 overflow-y-auto p-3 space-y-3">
-        {record?.result.error && (
-          <div className="rounded-md border border-error/40 bg-error/10 p-2.5 text-xs text-error">
-            <div className="font-semibold">
-              {t('query.result.records.errorDetail', '错误信息')}
+        {record?.result.error && (() => {
+          const localized = localizeSqlError(record.result.error, {
+            language: i18n?.language,
+            t,
+          });
+          return (
+            <div className="rounded-md border border-error/40 bg-error/10 p-2.5 text-xs text-error">
+              <div className="flex items-center gap-2 font-semibold">
+                <span>{t('query.result.records.errorDetail', '错误信息')}</span>
+                {localized.category && (
+                  <span className="rounded border border-error/30 bg-background/60 px-1.5 py-0.5 text-xs font-medium text-error">
+                    {localized.category}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 whitespace-pre-wrap break-words font-medium text-foreground">
+                {localized.summary}
+              </p>
+              {localized.hint && (
+                <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">
+                  {localized.hint}
+                </p>
+              )}
+              {localized.matched && localized.rawMessage !== localized.summary && (
+                <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-muted-foreground">
+                  {localized.rawMessage}
+                </p>
+              )}
             </div>
-            <p className="mt-1 whitespace-pre-wrap break-words font-mono">
-              {cleanErrorMessage(record.result.error.message)}
-            </p>
-          </div>
-        )}
+          );
+        })()}
 
         {logLines.length === 0 ? (
           <p className="text-xs text-muted-foreground">

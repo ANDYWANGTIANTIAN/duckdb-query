@@ -522,6 +522,13 @@
   .dq-grid-table .text-right {
     text-align: right;
   }
+
+  /* SQL 编辑器误用中文/全角标点高亮（与 VS Code unicodeHighlight 一致的黄色边框） */
+  .dq-sql-fullwidth-punct {
+    box-shadow: inset 0 0 0 1px hsl(var(--warning));
+    background-color: hsl(var(--warning) / 0.14);
+    border-radius: 2px;
+  }
 }
 
 @layer utilities {

@@ -10,6 +10,7 @@ import {
   type PushdownInfo,
 } from "@/api";
 import { showSuccessToast, showErrorToast } from "@/utils/toastHelpers";
+import { localizeSqlError } from "@/utils/sqlErrorLocalizer";
 import { toast } from "sonner";
 import type {
   SelectedTable,
@@ -35,6 +36,7 @@ import {
   closeResultTabsToRight,
   deriveSingleResultSlotLabel,
   pickAdjacentActiveTabId,
+  renameResultTab,
   toggleResultTabPin,
 } from '@/Query/ResultPanel/resultTabUtils';
 
@@ -95,6 +97,7 @@ export interface UseQueryWorkspaceReturn {
   closeResultTabsToLeftOf: (id: string) => void;
   closeResultTabsToRightOf: (id: string) => void;
   toggleResultTabPinById: (id: string) => void;
+  renameResultTabById: (id: string, name: string) => void;
   clearUnpinnedResultTabs: () => void;
   displayQueryPreview: (
     response: {
@@ -180,7 +183,7 @@ const requestSlotKey = (options?: { refresh?: boolean; tabId?: string }): string
   options?.refresh && options.tabId ? `tab:${options.tabId}` : SINGLE_SLOT_KEY;
 
 export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const retainQueryResults = loadQueryResultSettings().retainQueryResults;
 
   const [selectedTables, setSelectedTables] = useState<Record<string, SelectedTable[]>>({
@@ -748,7 +751,11 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
         }
         setLastFailure({ sql, source: querySource, errorMessage: (error as Error).message });
 
-        showErrorToast(t, undefined, t('query.error', { message: (error as Error).message }));
+        const toastSummary = localizeSqlError(error as Error, {
+          language: i18n?.language,
+          t,
+        }).summary;
+        showErrorToast(t, undefined, t('query.error', { message: toastSummary }));
         if (options?.propagateError) throw error;
       } finally {
         quackRequestIdsRef.current.delete(requestId);
@@ -762,6 +769,7 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       buildErrorLogs,
       commitFailedResult,
       commitSuccessfulResult,
+      i18n,
       retainQueryResults,
       runSqlQuery,
       t,
@@ -940,6 +948,10 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
 
   const toggleResultTabPinById = useCallback((id: string) => {
     setResultTabs((prev) => toggleResultTabPin(prev, id));
+  }, []);
+
+  const renameResultTabById = useCallback((id: string, name: string) => {
+    setResultTabs((prev) => renameResultTab(prev, id, name));
   }, []);
 
   const clearUnpinnedResultTabs = useCallback(() => {
@@ -1136,6 +1148,7 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
     closeResultTabsToLeftOf,
     closeResultTabsToRightOf,
     toggleResultTabPinById,
+    renameResultTabById,
     clearUnpinnedResultTabs,
     displayQueryPreview,
     cancelQuery,

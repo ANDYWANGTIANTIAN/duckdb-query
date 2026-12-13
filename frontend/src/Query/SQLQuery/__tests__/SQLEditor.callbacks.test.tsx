@@ -163,6 +163,18 @@ const stubState = vi.hoisted(() => {
     emitContentChange(false);
   };
 
+  const decorationSets: Array<unknown[]> = [];
+  const decorationsClear = vi.fn();
+  const createDecorationsCollection = vi.fn((initial: unknown[] = []) => {
+    decorationSets.push(initial);
+    return {
+      set: vi.fn((next: unknown[]) => {
+        decorationSets.push(next);
+      }),
+      clear: decorationsClear,
+    };
+  });
+
   const editorInstance = {
     getModel: vi.fn(() => model),
     setModel: vi.fn(),
@@ -215,6 +227,7 @@ const stubState = vi.hoisted(() => {
       actions.set(desc.id, desc);
       return { dispose: vi.fn() };
     }),
+    createDecorationsCollection,
     onDidChangeModelContent: vi.fn((listener: ContentListener) => {
       contentListeners.push(listener);
       return {
@@ -315,6 +328,7 @@ const stubState = vi.hoisted(() => {
       setMonarchTokensProvider: vi.fn(),
     },
     editor: {
+      OverviewRulerLane: { Right: 4 },
       defineTheme,
       setTheme,
       setModelMarkers,
@@ -332,6 +346,8 @@ const stubState = vi.hoisted(() => {
     create,
     commands,
     actions,
+    decorationSets,
+    decorationsClear,
     defineTheme,
     setTheme,
     setModelMarkers,
@@ -344,7 +360,10 @@ const stubState = vi.hoisted(() => {
       currentSelection = makeSelection(sl, sc, el, ec);
       emitSelectionChange();
     },
-    reset,
+    reset: () => {
+      reset();
+      decorationSets.length = 0;
+    },
     simulateUserEdit: (nextValue: string) => {
       currentValue = nextValue;
       const lines = getLines();
@@ -856,6 +875,67 @@ describe('SQLEditor (Monaco)', () => {
       }
       globalThis.requestAnimationFrame = originalRaf;
     }
+  });
+
+  it('configures unicodeHighlight and updates yellow-box decorations for Chinese punctuation (2026-12-13)', () => {
+    const { unmount } = render(<SQLEditor value={'SELECT aaa，\n  "你好"'} />);
+
+    expect(stubState.create).toHaveBeenCalledWith(
+      expect.any(HTMLElement),
+      expect.objectContaining({
+        unicodeHighlight: {
+          ambiguousCharacters: false,
+          invisibleCharacters: false,
+          nonBasicASCII: false,
+          includeComments: false,
+          includeStrings: false,
+        },
+      })
+    );
+
+    const latestAfterMount = stubState.decorationSets[stubState.decorationSets.length - 1] as Array<{
+      range: { startLineNumber: number; startColumn: number; endColumn: number };
+      options: { className: string };
+    }>;
+    expect(latestAfterMount).toHaveLength(1);
+    expect(latestAfterMount[0].options.className).toBe('dq-sql-fullwidth-punct');
+    expect(latestAfterMount[0].range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 11,
+      endColumn: 12,
+    });
+
+    act(() => {
+      stubState.simulateUserEdit('SELECT aaa， "金额（元），含“引号”"');
+    });
+    const latestWithQuotedAndUnquoted = stubState.decorationSets[
+      stubState.decorationSets.length - 1
+    ] as Array<{
+      range: { startLineNumber: number; startColumn: number; endColumn: number };
+      options: { className: string };
+    }>;
+    expect(latestWithQuotedAndUnquoted).toHaveLength(1);
+    expect(latestWithQuotedAndUnquoted[0].range).toMatchObject({
+      startLineNumber: 1,
+      startColumn: 11,
+      endColumn: 12,
+    });
+
+    act(() => {
+      stubState.simulateUserEdit(
+        'SELECT "金额（元），含“引号”；测试", \'单引号，测试\' FROM "业务域（一）"'
+      );
+    });
+    expect(stubState.decorationSets[stubState.decorationSets.length - 1]).toEqual([]);
+
+    act(() => {
+      stubState.simulateUserEdit('SELECT aaa, "你好"');
+    });
+    const latestAfterFix = stubState.decorationSets[stubState.decorationSets.length - 1];
+    expect(latestAfterFix).toEqual([]);
+
+    unmount();
+    expect(stubState.decorationsClear).toHaveBeenCalled();
   });
 });
 

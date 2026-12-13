@@ -4,7 +4,8 @@ import { Check, Copy } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { SQLHighlight } from '@/components/SQLHighlight';
 import type { ResultTabEntry } from '@/types/queryWorkspace';
-import { cleanErrorMessage, showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
+import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
+import { localizeSqlError } from '@/utils/sqlErrorLocalizer';
 import {
   formatRecordDuration,
   type ActiveExecutionRecord,
@@ -31,7 +32,7 @@ export const ExecutionOverviewView: React.FC<ExecutionOverviewViewProps> = ({
   record,
   activeExecution = null,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const [copiedSql, setCopiedSql] = useState(false);
 
   if (!record && !activeExecution) {
@@ -92,6 +93,9 @@ export const ExecutionOverviewView: React.FC<ExecutionOverviewViewProps> = ({
   };
 
   const summaryItems: Array<{ label: string; value: string; error?: boolean }> = [
+    ...(record?.customName
+      ? [{ label: t('query.result.records.recordName', '记录名称'), value: record.customName }]
+      : []),
     { label: t('query.result.records.status', '执行状态'), value: statusText, error: isError },
     { label: t('query.result.records.sourceEngine', '执行引擎'), value: sourceLabel },
     { label: t('query.result.records.startedAt', '开始时间'), value: formatFullDateTime(startedAt) },
@@ -140,16 +144,37 @@ export const ExecutionOverviewView: React.FC<ExecutionOverviewViewProps> = ({
       </div>
 
       {/* 失败原因 */}
-      {record?.result.error && (
-        <div className="rounded-md border border-error/40 bg-error/10 p-2.5 text-xs text-error">
-          <div className="font-semibold">
-            {t('query.result.records.errorDetail', '错误信息')}
+      {record?.result.error && (() => {
+        const localized = localizeSqlError(record.result.error, {
+          language: i18n?.language,
+          t,
+        });
+        return (
+          <div className="rounded-md border border-error/40 bg-error/10 p-2.5 text-xs text-error">
+            <div className="flex items-center gap-2 font-semibold">
+              <span>{t('query.result.records.errorDetail', '错误信息')}</span>
+              {localized.category && (
+                <span className="rounded border border-error/30 bg-background/60 px-1.5 py-0.5 text-xs font-medium text-error">
+                  {localized.category}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 whitespace-pre-wrap break-words font-medium text-foreground">
+              {localized.summary}
+            </p>
+            {localized.hint && (
+              <p className="mt-1 whitespace-pre-wrap break-words text-muted-foreground">
+                {localized.hint}
+              </p>
+            )}
+            {localized.matched && localized.rawMessage !== localized.summary && (
+              <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-muted-foreground">
+                {localized.rawMessage}
+              </p>
+            )}
           </div>
-          <p className="mt-1 whitespace-pre-wrap break-words font-mono">
-            {cleanErrorMessage(record.result.error.message)}
-          </p>
-        </div>
-      )}
+        );
+      })()}
 
       {/* 执行 SQL（纯静态 colorize 高亮） */}
       {sql && (

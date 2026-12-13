@@ -52,6 +52,7 @@ import { agentChatBus, useAgentChatBus } from './ai/agentChatBus';
 import { registerWorkbenchCommand } from '@/Query/workbenchCommands';
 import { FederationChip } from '@/Query/components/FederationChip';
 import type { ApiError } from '@/api';
+import { localizeSqlError, type LocalizeSqlErrorOptions } from '@/utils/sqlErrorLocalizer';
 
 const EMPTY_SELECTION: SQLEditorSelectionState = {
   hasSelection: false,
@@ -84,16 +85,26 @@ function isAbortOrCancelError(error: unknown): boolean {
   return msg.includes('abort') || msg.includes('cancel');
 }
 
-function diagnosticFromApiError(error: unknown): SQLErrorDiagnostic | null {
+function diagnosticFromApiError(
+  error: unknown,
+  localizeOptions?: LocalizeSqlErrorOptions
+): SQLErrorDiagnostic | null {
   const location = (error as ApiError | undefined)?.details?.sql_location;
   if (!location || typeof location !== 'object') return null;
   const raw = location as Record<string, unknown>;
   if (typeof raw.line !== 'number' || typeof raw.column !== 'number') return null;
+  const localized = localizeSqlError(error as ApiError | Error, localizeOptions);
+  const message =
+    localized.matched && localized.summary && localized.summary !== localized.rawMessage
+      ? `${localized.summary}\n${localized.rawMessage}`
+      : error instanceof Error
+        ? error.message
+        : 'SQL error';
   return {
     line: raw.line,
     column: raw.column,
     endColumn: typeof raw.end_column === 'number' ? raw.end_column : undefined,
-    message: error instanceof Error ? error.message : 'SQL error',
+    message,
   };
 }
 
@@ -164,7 +175,7 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
   isActive = true,
   editorFill = false,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const queryClient = useContext(QueryClientContext);
   const [isExecuting, setIsExecuting] = useState(false);
   const [dismissedWarning, setDismissedWarning] = useState(false);
@@ -585,7 +596,10 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
       startColumn: number,
       shouldShift: boolean
     ) => {
-      const rawDiagnostic = diagnosticFromApiError(err);
+      const rawDiagnostic = diagnosticFromApiError(err, {
+        language: i18n?.language,
+        t,
+      });
       if (rawDiagnostic && shouldShift) {
         const lineShift = Math.max(0, startLineNumber - 1);
         const colShift =

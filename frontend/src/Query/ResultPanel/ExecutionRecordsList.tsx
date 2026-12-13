@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   CheckCircle2,
@@ -6,6 +6,7 @@ import {
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
+  Pencil,
   Pin,
   PinOff,
   RefreshCw,
@@ -27,6 +28,8 @@ import { cn } from '@/lib/utils';
 import type { ExecutionBatchInfo, ResultTabEntry } from '@/types/queryWorkspace';
 import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
 
+export const DEFAULT_EXECUTION_RECORDS_WIDTH = 240;
+
 export interface ActiveExecutionRecord {
   requestId: string;
   startedAt: number;
@@ -39,11 +42,13 @@ export interface ExecutionRecordsListProps {
   activeRecordId: string | null;
   activeExecution?: ActiveExecutionRecord | null;
   collapsed: boolean;
+  width?: number;
   onToggleCollapse: () => void;
   onSelectRecord?: (id: string) => void;
   onCloseRecord?: (id: string) => void;
   onCloseOtherRecords?: (id: string) => void;
   onTogglePinRecord?: (id: string) => void;
+  onRenameRecord?: (id: string, name: string) => void;
   onRefreshRecord?: (id: string) => void;
   onClearUnpinned?: () => void;
 }
@@ -72,19 +77,32 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
   activeRecordId,
   activeExecution = null,
   collapsed,
+  width = DEFAULT_EXECUTION_RECORDS_WIDTH,
   onToggleCollapse,
   onSelectRecord,
   onCloseRecord,
   onCloseOtherRecords,
   onTogglePinRecord,
+  onRenameRecord,
   onRefreshRecord,
   onClearUnpinned,
 }) => {
   const { t } = useTranslation('common');
   const [searchQuery, setSearchQuery] = useState('');
+  const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+  const [editingValue, setEditingValue] = useState('');
+  const editInputRef = useRef<HTMLInputElement>(null);
+  const skipCommitOnBlurRef = useRef(false);
+  const pendingMenuRenameRef = useRef(false);
 
   const totalCount = records.length + (activeExecution ? 1 : 0);
   const hasUnpinned = useMemo(() => records.some((record) => !record.pinned), [records]);
+
+  useEffect(() => {
+    if (!editingRecordId) return;
+    editInputRef.current?.focus();
+    editInputRef.current?.select();
+  }, [editingRecordId]);
 
   const orderedRecords = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -95,11 +113,13 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
           const sqlText = (record.query.sql || '').toLowerCase();
           const remark = (record.remark || '').toLowerCase();
           const label = (record.label || '').toLowerCase();
+          const customName = (record.customName || '').toLowerCase();
           const errorMsg = (record.result.error?.message || '').toLowerCase();
           return (
             sqlText.includes(query) ||
             remark.includes(query) ||
             label.includes(query) ||
+            customName.includes(query) ||
             timestamp.includes(query) ||
             errorMsg.includes(query)
           );
@@ -116,6 +136,37 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
       })
       .map(({ record }) => record);
   }, [records, searchQuery]);
+
+  const getDefaultRecordTitle = (record: ResultTabEntry): string =>
+    record.startedAt
+      ? formatRecordTimestamp(record.startedAt)
+      : record.labelSeq !== undefined
+        ? t('query.result.tabLabel', {
+            n: record.labelSeq,
+            defaultValue: '结果_{{n}}',
+          })
+        : record.label;
+
+  const startRename = (record: ResultTabEntry) => {
+    if (!onRenameRecord) return;
+    skipCommitOnBlurRef.current = false;
+    setEditingRecordId(record.id);
+    setEditingValue(record.customName ?? '');
+  };
+
+  const commitRename = (recordId: string) => {
+    if (!onRenameRecord) {
+      setEditingRecordId(null);
+      return;
+    }
+    onRenameRecord(recordId, editingValue);
+    setEditingRecordId(null);
+  };
+
+  const cancelRename = () => {
+    skipCommitOnBlurRef.current = true;
+    setEditingRecordId(null);
+  };
 
   const handleCopySql = async (sql: string) => {
     try {
@@ -159,7 +210,9 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
     <aside
       data-testid="execution-records-list"
       data-collapsed="false"
-      className="flex w-60 shrink-0 flex-col border-r border-border bg-surface min-h-0"
+      // 动态宽度例外：运行记录侧栏支持用户拖拽调整宽度
+      style={{ width: `${width}px` }}
+      className="flex shrink-0 flex-col bg-surface min-h-0"
     >
       {/* 头部标题栏 */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-1 border-b border-border px-2.5">
@@ -262,14 +315,12 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
             const isActive = record.id === activeRecordId;
             const isError = record.status === 'error' || Boolean(record.result.error);
             const isLoading = Boolean(record.result.loading);
-            const titleText = record.startedAt
-              ? formatRecordTimestamp(record.startedAt)
-              : record.labelSeq !== undefined
-                ? t('query.result.tabLabel', {
-                    n: record.labelSeq,
-                    defaultValue: '结果_{{n}}',
-                  })
-                : record.label;
+            const isEditing = editingRecordId === record.id;
+            const defaultTitleText = getDefaultRecordTitle(record);
+            const titleText = record.customName || defaultTitleText;
+            const titleTooltip = record.customName
+              ? `${record.customName} (${defaultTitleText})`
+              : defaultTitleText;
             const sqlSnippet =
               record.remark || (record.query.sql || '').replace(/\s+/g, ' ').trim();
             const durationText = formatRecordDuration(record.result.execTime);
@@ -306,20 +357,79 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
                       ) : (
                         <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-success" />
                       )}
-                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground tabular-nums">
-                        {titleText}
-                      </span>
-                      {record.statementTotal && record.statementTotal > 1 && (
+
+                      {isEditing ? (
+                        <Input
+                          ref={editInputRef}
+                          type="text"
+                          value={editingValue}
+                          onChange={(event) => setEditingValue(event.target.value)}
+                          onClick={(event) => event.stopPropagation()}
+                          onDoubleClick={(event) => event.stopPropagation()}
+                          onMouseDown={(event) => event.stopPropagation()}
+                          onKeyDown={(event) => {
+                            event.stopPropagation();
+                            if (event.key === 'Enter') {
+                              event.preventDefault();
+                              commitRename(record.id);
+                            } else if (event.key === 'Escape') {
+                              event.preventDefault();
+                              cancelRename();
+                            }
+                          }}
+                          onBlur={() => {
+                            if (skipCommitOnBlurRef.current) {
+                              skipCommitOnBlurRef.current = false;
+                              return;
+                            }
+                            commitRename(record.id);
+                          }}
+                          placeholder={t(
+                            'query.result.records.renamePlaceholder',
+                            '输入名称，留空恢复默认'
+                          )}
+                          aria-label={t('query.result.records.rename', '重命名')}
+                          className="h-6 min-w-0 flex-1 bg-background px-1.5 py-0 text-xs"
+                        />
+                      ) : (
+                        <span
+                          className="min-w-0 flex-1 truncate text-xs font-medium text-foreground tabular-nums"
+                          title={titleTooltip}
+                          onDoubleClick={(event) => {
+                            if (!onRenameRecord) return;
+                            event.stopPropagation();
+                            startRename(record);
+                          }}
+                        >
+                          {titleText}
+                        </span>
+                      )}
+
+                      {!isEditing && record.statementTotal && record.statementTotal > 1 && (
                         <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground tabular-nums">
                           {record.statementIndex}/{record.statementTotal}
                         </span>
                       )}
-                      {record.pinned && (
+                      {!isEditing && record.pinned && (
                         <Pin className="h-3 w-3 shrink-0 text-primary" />
                       )}
 
-                      {(onTogglePinRecord || onCloseRecord) && (
+                      {!isEditing && (onRenameRecord || onTogglePinRecord || onCloseRecord) && (
                         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                          {onRenameRecord && (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                startRename(record);
+                              }}
+                              aria-label={t('query.result.records.rename', '重命名')}
+                              title={t('query.result.records.rename', '重命名')}
+                              className="rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          )}
                           {onTogglePinRecord && (
                             <button
                               type="button"
@@ -389,11 +499,29 @@ export const ExecutionRecordsList: React.FC<ExecutionRecordsListProps> = ({
                   </div>
                 </ContextMenuTrigger>
 
-                <ContextMenuContent>
+                <ContextMenuContent
+                  onCloseAutoFocus={(event) => {
+                    if (pendingMenuRenameRef.current) {
+                      event.preventDefault();
+                      pendingMenuRenameRef.current = false;
+                    }
+                  }}
+                >
                   {onRefreshRecord && (
                     <ContextMenuItem onSelect={() => onRefreshRecord(record.id)}>
                       <RefreshCw className="mr-2 h-3.5 w-3.5" />
                       {t('query.result.records.rerun', '重新执行')}
+                    </ContextMenuItem>
+                  )}
+                  {onRenameRecord && (
+                    <ContextMenuItem
+                      onSelect={() => {
+                        pendingMenuRenameRef.current = true;
+                        startRename(record);
+                      }}
+                    >
+                      <Pencil className="mr-2 h-3.5 w-3.5" />
+                      {t('query.result.records.rename', '重命名')}
                     </ContextMenuItem>
                   )}
                   {onTogglePinRecord && (

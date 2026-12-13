@@ -30,16 +30,16 @@
 | 能力域 | 核心实现位置 | 关键特性 |
 |--------|--------------|----------|
 | **DuckDB 原生补全接口** | `api/routers/sql_autocomplete.py`、`api/core/services/sql_autocomplete_service.py` | 只读 `POST /api/duckdb/autocomplete`，安全调用 DuckDB 内置 `sql_auto_complete(?)` 并结合目录元数据返回候选项 |
-| **离线 Monaco 全栈 SQL 渲染** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoDiagnostics.ts}`、`frontend/src/components/SQLHighlight.tsx`、`frontend/src/Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步（含主题联动中英文右键菜单与完整浮层配色）、Parser/Binder 错误波浪线；只读卡片统一 `monaco.editor.colorize()`、AI Diff 统一 `createDiffEditor()`，已零 CodeMirror 依赖 |
-| **补全联调与 VS Code 交互** | `frontend/src/Query/SQLQuery/{monacoDuckDBCompletion.ts,monacoDuckDBFormatter.ts,sqlStatementAtCursor.ts}`、`frontend/src/api/queryApi.ts` | 防抖对接后端补全并融合本地表/列元数据；`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F`（`sql-formatter`）格式化、多光标编辑 |
-| **表详情抽屉、划选/串行执行与列表式运行记录** | `api/core/services/table_overview_service.py`、`frontend/src/Query/DataSourcePanel/{TableItem,TableDetailDrawer,ContextMenu}.tsx`、`frontend/src/hooks/useTableOverview.ts`、`frontend/src/Query/SQLQuery/{SQLEditor,SQLToolbar,SQLQueryPanel}.tsx`、`frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView,ResultPanel}.tsx` | 左侧点击表展开底部抽屉（字段/详情，外部支持分区的库展示分区、DuckDB 隐藏分区 Tab，零全表扫描）+ 右侧悬浮与详情复制默认格式化 SELECT/DDL（单击/双击表均不覆盖当前 SQL，右键「打开预览 SQL」脏草稿新建 Tab）；表右键导出支持 CSV/Parquet/财务级 `.xlsx`；支持划选「部分运行」与 `;` 串行多语句执行（遇错/取消停止并映射定位）；默认启用左侧可折叠「运行记录」+ 右侧「结果 \| 日志 \| 概览」视图 |
+| **离线 Monaco 全栈 SQL 渲染** | `frontend/src/Query/SQLQuery/{SQLEditor.tsx,monacoSetup.ts,monacoDuckDBLanguage.ts,monacoDuckDBTheme.ts,monacoChinesePunctuation.ts,monacoDiagnostics.ts}`、`frontend/src/components/SQLHighlight.tsx`、`frontend/src/Query/SQLQuery/ai/SQLChangePreviewDialog.tsx`、`frontend/src/utils/sqlErrorLocalizer.ts`、`api/core/common/sql_syntax_diagnostics.py` | Vite 本地打包 `editor.worker`、DuckDB 2.0 Monarch 高亮、亮/暗双主题同步（含主题联动中英文右键菜单与完整浮层配色）、SQL 语义感知误用中文/全角标点黄框高亮（关闭原生 `unicodeHighlight` 以避免 `""`/`''`/`$$`/注释误报，弯引号破坏定界仍可识别）、后端英文结构化诊断与前端三层 SQL 报错中文化（保留可折叠原始报错及 AI 修复/自愈原文）；只读卡片统一 `monaco.editor.colorize()`、AI Diff 统一 `createDiffEditor()`，已零 CodeMirror 依赖 |
+| **补全联调与 VS Code 交互** | `frontend/src/Query/SQLQuery/{monacoDuckDBCompletion.ts,monacoDuckDBFormatter.ts,sqlStatementAtCursor.ts}`、`frontend/src/api/queryApi.ts` | 防抖桥接后端补全并融合本地表/列元数据（未闭合双引号内过滤关键字/运算符并消费 Monaco 自动配对尾引号 `"`，避免 `"列名""` 重复）；`Ctrl/Cmd + Enter` 执行当前/选中语句、`Shift + Alt + F`（`sql-formatter`）格式化、多光标编辑 |
+| **表详情抽屉、划选/串行执行与列表式运行记录** | `api/core/services/table_overview_service.py`、`frontend/src/Query/DataSourcePanel/{TableItem,TableDetailDrawer,ContextMenu}.tsx`、`frontend/src/hooks/useTableOverview.ts`、`frontend/src/Query/SQLQuery/{SQLEditor,SQLToolbar,SQLQueryPanel}.tsx`、`frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView,ResultPanel}.tsx` | 左侧点击表展开底部抽屉（字段/详情，外部支持分区的库展示分区、DuckDB 隐藏分区 Tab，零全表扫描）+ 右侧悬浮与详情复制默认格式化 SELECT/DDL（单击/双击表均不覆盖当前 SQL，右键「打开预览 SQL」脏草稿新建 Tab）；表右键导出支持 CSV/Parquet/财务级 `.xlsx`；支持划选「部分运行」与 `;` 串行多语句执行（遇错/取消停止并映射定位）；默认启用左侧可折叠/可拖拽调整宽度并持久化（`localStorage`）的「运行记录」（支持悬停/双击/右键重命名并同步至搜索/概览/Excel Sheet 名）+ 右侧「结果 \| 日志 \| 概览」视图 |
 | **财务级 Excel 导出与离线打包** | `api/core/data/financial_excel_export.py`、`api/routers/query_export.py`、`api/routers/async_tasks.py`、`scripts/build-windows-offline.ps1`、`api/scripts/frozen_smoke.py` | `openpyxl` 流式导出（千分位金额、>15 位长编码/标识列强制 `@` 文本、CJK 自适应列宽、1,048,576 行前置拦截、多 Sheet 导出）；Windows x64 断网 NSIS 一键打包与冒烟验证 |
 
 ---
 
-# DuckQuery 项目 AGENT 规则（v4.2 · CPA Workbench）
+# DuckQuery 项目 AGENT 规则（v4.3 · CPA Workbench）
 
-> **更新时间**：2026-12-09（v4.1 → v4.2：同步工作台左侧底部表详情抽屉、悬停复制格式化 SELECT/DDL、表右键 `.xlsx` 导出、主题联动中英文编辑器右键菜单、SQL 划选部分运行与 `;` 串行执行、列表式运行记录基线）  
+> **更新时间**：2026-12-13（v4.2 → v4.3：双引号中文列名补全消重、SQL 语义感知中文/全角标点黄框高亮且不误报 `""` 内文本、后端词法/语法结构化诊断＋前端三层报错中文化与可折叠原文保留、运行记录重命名与宽度拖拽持久化）  
 > **适用范围**：全项目（前端、后端、MCP、测试、文档）  
 > **权威性**：本文件为唯一 AGENT 约束来源。  
 > **契约真相表**：`frontend/src/api/*` 在用路径、部署入口与字段语义见 [`docs/API_CONTRACT_FE_BE.md`](docs/API_CONTRACT_FE_BE.md)（与 §8 响应格式互补）。**改 API 时须先更新该表，再改后端与 `frontend/src/api/*`。**  
@@ -156,12 +156,14 @@ duckdb-query/
 | `frontend/src/api/aiApi.ts` / `extensionsApi.ts` / `queryExportApi.ts` / `engineCompatApi.ts` | AI / 扩展 / 结果导出 / 引擎兼容 API 模块（已入 barrel） |
 | `frontend/src/utils/cacheInvalidation.ts` | 缓存失效工具（§4.5） |
 | `frontend/src/utils/sqlLiteral.ts` | SQL 字符串字面量转义（`sqlStringLiteral`），**禁止再手写 replace** |
+| `frontend/src/utils/sqlErrorLocalizer.ts` | 三层 SQL 报错中文化引擎（保留原始英文报错与 `zh`/`en` 双语开关） |
 | `frontend/src/Query/SQLQuery/monacoSetup.ts` | **本地离线 Monaco Editor 唯一初始化入口**（`editor.worker?worker`、语言/补全/格式化/主题注册） |
-| `frontend/src/Query/SQLQuery/monacoDuckDB{Language,Theme,Completion,Formatter}.ts` + `monacoDiagnostics.ts` + `sqlStatementAtCursor.ts` | DuckDB 2.0 Monarch 词法高亮、亮/暗主题（含 Diff 配色）、原生补全联调、DataGrip 风格格式化、诊断波浪线、划选部分运行与分号多语句串行拆分 |
+| `frontend/src/Query/SQLQuery/monacoDuckDB{Language,Theme,Completion,Formatter}.ts` + `monacoChinesePunctuation.ts` + `monacoDiagnostics.ts` + `sqlStatementAtCursor.ts` | DuckDB 2.0 Monarch 词法高亮、亮/暗双主题（含 Diff 配色）、原生补全联调、DataGrip 风格格式化、SQL 语义中文/全角标点黄框高亮、诊断波浪线、划选部分运行与分号多语句串行拆分 |
 | `frontend/src/components/SQLHighlight.tsx` | 轻量只读 SQL 高亮（`monaco.editor.colorize()` 纯静态 DOM，禁止实例化 `editor.create()`） |
 | `frontend/src/Query/DataSourcePanel/TableDetailDrawer.tsx` + `frontend/src/hooks/useTableOverview.ts` | 左侧底部可调高表详情抽屉（字段/分区/详情）与表概览 TanStack Query 缓存 Hook |
-| `frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView}.tsx` | 列表式运行记录左侧栏（搜索/置顶/取消/状态）与右侧日志/概览详情视图 |
+| `frontend/src/Query/ResultPanel/{ExecutionRecordsList,ExecutionLogView,ExecutionOverviewView}.tsx` | 列表式运行记录左侧栏（搜索/置顶/重命名/拖拽调整宽度并持久化/取消/状态）与右侧日志/概览详情视图 |
 | `api/routers/sql_autocomplete.py` + `api/core/services/sql_autocomplete_service.py` | 只读 DuckDB 原生 `sql_auto_complete(?)` 补全接口与服务 |
+| `api/core/common/sql_syntax_diagnostics.py` | SQL 词法、未识别语句开头与中文/全角标点英文结构化诊断（`details.error_kind` / `sql_location` / `fullwidth_punctuation`） |
 | `api/core/services/table_overview_service.py` | 零全表扫描表概览服务（系统目录 + 存储统计 + 分区 + DDL） |
 | `api/core/data/ingestion_precision.py` | 财务导入防失真（禁升 `DOUBLE`、标识列与长数字串强制 `VARCHAR` 保留前导零） |
 | `api/core/data/financial_excel_export.py` | CPA 财务级 `openpyxl` 流式 `.xlsx` 导出（千分位、长编码 `@` 文本、自适应列宽、1,048,576 行拦截、多 Sheet） |
@@ -283,9 +285,9 @@ cd frontend && npx tauri build --bundles app --config '{"bundle":{"createUpdater
 | 主 SQL 编辑器 | `Query/SQLQuery/SQLEditor.tsx` | `monaco.editor.create()` | 工作台主 SQL 输入，经 `monacoSetup.ts` 单例初始化，Vite `?worker` 打包 `editor.worker` |
 | AI 变更对比 | `Query/SQLQuery/ai/SQLChangePreviewDialog.tsx` | `monaco.editor.createDiffEditor({ readOnly: true })` | 单实例只读左右 Diff，复用 DuckDB 2.0 词法与亮/暗双主题 |
 | 只读高亮预览 | `components/SQLHighlight.tsx` | `monaco.editor.colorize()`（纯静态 DOM） | 历史、任务、指标卡、表详情 DDL（`TableDetailDrawer`）、运行概览（`ExecutionOverviewView`）、JOIN/透视/集合 SQL 只读预览；**不创建编辑器实例**，严禁在列表卡片/抽屉中实例化 `monaco.editor.create()` |
-| 词法与主题 | `monacoDuckDBLanguage.ts` + `monacoDuckDBTheme.ts` | Monaco Monarch | DuckDB 2.0 轻量词法规则与亮/暗双主题（含 Diff 配色）统一供三处复用（禁引 `monaco-sql-languages`） |
-| 补全与格式化 | `monacoDuckDBCompletion.ts` + `monacoDuckDBFormatter.ts` + `sqlStatementAtCursor.ts` | Monaco Provider | 防抖桥接 `POST /api/duckdb/autocomplete`（`sql_auto_complete()`）并结合本地元数据展示列类型；`Shift + Alt + F` 调用 `formatSQLDataGrip`（`sql-formatter`）；支持划选「部分运行」（工具栏/悬浮按钮/右键菜单）与 `;` 分隔多语句串行执行（遇错/取消停止并偏移映射诊断行号）；支持多光标编辑 |
-| 诊断波浪线 | `monacoDiagnostics.ts` | Monaco Markers | 将后端 Parser/Binder 错误坐标映射至 `setModelMarkers` 红色波浪线 |
+| 词法与主题 | `monacoDuckDBLanguage.ts` + `monacoDuckDBTheme.ts` + `monacoChinesePunctuation.ts` | Monaco Monarch + Decorations | DuckDB 2.0 轻量词法规则与亮/暗双主题（含 Diff 配色）统一供三处复用（禁引 `monaco-sql-languages`）；主编辑器与 Diff 弹窗均关闭内置 `unicodeHighlight`（因 `"..."` 词法归类为 `identifier`），由 `monacoChinesePunctuation.ts` 统一用黄色方框标出 SQL 语法区误用中文/全角标点，完整闭合 `""`/`''`/`$$`/注释内不误报 |
+| 补全与格式化 | `monacoDuckDBCompletion.ts` + `monacoDuckDBFormatter.ts` + `sqlStatementAtCursor.ts` | Monaco Provider | 防抖桥接 `POST /api/duckdb/autocomplete`（`sql_auto_complete()`）并结合本地元数据展示列类型（未闭合双引号内过滤关键字/运算符并消费自动闭合尾引号 `"`）；`Shift + Alt + F` 调用 `formatSQLDataGrip`（`sql-formatter`）；支持划选「部分运行」（工具栏/悬浮按钮/右键菜单）与 `;` 分隔多语句串行执行（遇错/取消停止并偏移映射诊断行号）；支持多光标编辑 |
+| 诊断与报错中文化 | `monacoDiagnostics.ts` + `utils/sqlErrorLocalizer.ts` | Monaco Markers + 3-Tier Localizer | 将后端 Parser/Binder/词法结构化错误坐标映射至 `setModelMarkers` 红色波浪线；经 `localizeSqlError` 在结果区（含可折叠原文）、日志、概览、Toast 与诊断浮层展示中文报错分类、摘要与排错建议 |
 
 - **离线红线**：严禁在 Monaco 配置中引用外部 CDN；只加载 Monaco 核心编辑特性，不加载 70+ 无关语言 Worker；已彻底移除 CodeMirror 6 依赖。
 - 只读 SQL 展示优先 `SQLHighlight`，避免无高亮的 `<pre className="font-mono">`。

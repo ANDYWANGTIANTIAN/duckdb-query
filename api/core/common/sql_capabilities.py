@@ -55,11 +55,17 @@ _READ_ONLY_PRAGMAS = {
 _ORACLE_WRITE_PREFIXES = ("ORACLE_EXECUTE", "ORACLE_PLSQL", "ORACLE_CALL_", "ORACLE_SNAPSHOT")
 
 
-def _tokens(sql: str):
+def tokenize_sql_with_error(sql: str) -> tuple[list, Optional[Exception]]:
+    """Tokenize SQL using DuckDB dialect and return ``(tokens, error)``."""
     try:
-        return sqlglot.tokenize(sql, read="duckdb")
-    except Exception:  # pylint: disable=broad-except
-        return []
+        return sqlglot.tokenize(sql, read="duckdb"), None
+    except Exception as exc:  # pylint: disable=broad-except
+        return [], exc
+
+
+def _tokens(sql: str):
+    tokens, _ = tokenize_sql_with_error(sql)
+    return tokens
 
 
 def _starts_query(tokens) -> bool:
@@ -88,6 +94,11 @@ def _has_side_effect_token(tokens: Iterable) -> bool:
         and str(token.text).upper() in _SIDE_EFFECT_WORDS
         for token in tokens
     )
+
+
+def has_side_effect_sql_tokens(tokens: Iterable) -> bool:
+    """Return whether tokenized SQL contains non-literal side-effect keywords."""
+    return _has_side_effect_token(tokens)
 
 
 def _function_names(tokens: list) -> Iterable[str]:

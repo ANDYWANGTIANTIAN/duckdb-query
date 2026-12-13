@@ -253,10 +253,52 @@ describe('ResultPanel 联邦导出', () => {
     expect(message).toContain('CSV');
     expect(message).toContain('Parquet');
   });
+  /** Regression 2026-12-13: renamed execution history entries supply Excel sheet names. */
+  it('uses customName as Excel sheet name when multi-sheet exporting renamed records', async () => {
+    exportMock.mockClear();
+    exportMock.mockResolvedValue({
+      file_id: 'f-renamed-xlsx',
+      download_url: '/api/query-results/export/f-renamed-xlsx/download',
+      format: 'xlsx',
+      sheet_count: 2,
+    });
+    const tabs = [
+      {
+        id: 't1',
+        label: '结果_1',
+        labelSeq: 1,
+        customName: '科目汇总_重命名',
+        query: { sql: 'SELECT * FROM trial_balance', source: { type: 'duckdb' } },
+        result: { data: [{ a: 1 }], columns: ['a'], loading: false, error: null },
+      },
+      {
+        id: 't2',
+        label: '结果_2',
+        labelSeq: 2,
+        query: { sql: 'SELECT * FROM bank_flow', source: { type: 'duckdb' } },
+        result: { data: [{ b: 2 }], columns: ['b'], loading: false, error: null },
+      },
+    ];
+    render(
+      <Wrap>
+        <ResultPanel data={null} retainQueryResults resultTabs={tabs as never} activeResultTabId="t1" />
+      </Wrap>
+    );
+    fireEvent.click(screen.getByTestId('export-excel-multisheet'));
+    await waitFor(() => expect(exportMock).toHaveBeenCalledTimes(1));
+    expect(exportMock).toHaveBeenCalledWith({
+      format: 'xlsx',
+      sheets: [
+        expect.objectContaining({ sheet_name: '科目汇总_重命名' }),
+        expect.objectContaining({ sheet_name: 'query.result.tabLabel' }),
+      ],
+    });
+  });
 });
 
 /** Regression 2026-11-03: export retains the original remote service and base SQL. */
 it('exports full remote results from the captured service', async () => {
+  exportMock.mockClear();
   exportMock.mockResolvedValue({ file_id: 'remote-export', download_url: '/api/query-results/export/remote-export/download', format: 'parquet' });
   render(<Wrap><ResultPanel data={[{ id: 1 }]} currentSQL="SELECT * FROM orders LIMIT 10" currentBaseSQL="SELECT * FROM orders" source={{ type: 'quack', connectionId: 'service-a', connectionName: 'Analytics' }} /></Wrap>);
   fireEvent.click(screen.getByTestId('export-parquet'));

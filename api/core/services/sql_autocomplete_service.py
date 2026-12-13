@@ -1305,20 +1305,36 @@ def _normalize_native_row(
     if not cleaned:
         return None
 
+    if ctx.quoted_partial:
+        if suggestion_type in ("keyword", "scalar_function", "table_function"):
+            return None
+        if suggestion_type is None and not any(
+            ch == "_" or ch.isalnum() for ch in cleaned.strip('"')
+        ):
+            return None
+
     typed_fragment = ""
     if raw_start <= len(ctx.stmt_prefix.encode("utf-8")):
         try:
             typed_fragment = ctx.stmt_prefix.encode("utf-8")[raw_start:].decode("utf-8", errors="ignore")
         except Exception:  # pylint: disable=broad-except
             typed_fragment = ""
-    user_quoted = typed_fragment.lstrip().startswith('"')
+    user_quoted = ctx.quoted_partial or typed_fragment.lstrip().startswith('"')
 
-    if (
-        suggestion_type in _IDENTIFIER_TYPES or suggestion_type is None
-    ) and cleaned.startswith('"') and cleaned.endswith('"'):
-        unquoted = _unquote_identifier(cleaned)
-        if not user_quoted and _is_safe_unquoted_identifier(unquoted, reserved_keywords):
-            cleaned = unquoted
+    if suggestion_type in _IDENTIFIER_TYPES or suggestion_type is None:
+        if ctx.quoted_partial:
+            if cleaned.endswith('"') and not cleaned.startswith('"'):
+                cleaned = quote_identifier(cleaned[:-1].replace('""', '"'))
+                start_utf16 = ctx.replace_start_utf16
+            elif not (cleaned.startswith('"') and cleaned.endswith('"')):
+                cleaned = quote_identifier(cleaned)
+                start_utf16 = ctx.replace_start_utf16
+            elif start_utf16 > ctx.replace_start_utf16:
+                start_utf16 = ctx.replace_start_utf16
+        elif cleaned.startswith('"') and cleaned.endswith('"'):
+            unquoted = _unquote_identifier(cleaned)
+            if not user_quoted and _is_safe_unquoted_identifier(unquoted, reserved_keywords):
+                cleaned = unquoted
 
     if suggestion_type == "keyword":
         cleaned = cleaned.upper()
@@ -1448,7 +1464,7 @@ def _offline_syntax_suggestions(
     limit: int,
 ) -> List[Dict[str, Any]]:
     """Provide SQL keywords and built-in functions when native extension is absent."""
-    if ctx.qualifiers:
+    if ctx.qualifiers or ctx.quoted_partial:
         return []
 
     partial_low = ctx.partial.lower()

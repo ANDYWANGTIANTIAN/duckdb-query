@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, Database, Loader2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { cleanErrorMessage } from '@/utils/toastHelpers';
+import { localizeSqlError } from '@/utils/sqlErrorLocalizer';
 import { DataGridWrapper } from './DataGridWrapper';
 import type { DataGridApi } from './DataGridWrapper';
 import type { DataGridColumnInfo } from './types';
@@ -35,7 +35,7 @@ export const ResultTabGridPane: React.FC<ResultTabGridPaneProps> = ({
   onColumnVisibilityChange,
   emptyMessage,
 }) => {
-  const { t } = useTranslation('common');
+  const { t, i18n } = useTranslation('common');
   const { result } = tab;
   const { data, columns, duckdbColumnTypes, loading, error, execTime, previewLimitApplied } = result;
   const gridRef = useRef<DataGridApi>(null);
@@ -92,6 +92,10 @@ export const ResultTabGridPane: React.FC<ResultTabGridPaneProps> = ({
   }, [loading, data]);
 
   if (error) {
+    const localizedError = localizeSqlError(error, {
+      language: i18n?.language,
+      t,
+    });
     return (
       <div
         className={cn('absolute inset-0 flex items-center justify-center bg-background', !isActive && 'hidden')}
@@ -99,8 +103,28 @@ export const ResultTabGridPane: React.FC<ResultTabGridPaneProps> = ({
       >
         <div className="flex flex-col items-center gap-3 text-destructive max-w-md text-center px-4">
           <AlertCircle className="h-10 w-10" />
-          <span className="font-medium">{t('query.result.error', '查询失败')}</span>
-          <span className="text-sm text-muted-foreground">{cleanErrorMessage(error.message)}</span>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <span className="font-medium">{t('query.result.error', '查询失败')}</span>
+            {localizedError.category && (
+              <span className="rounded border border-error/30 bg-error/10 px-1.5 py-0.5 text-xs font-medium text-error">
+                {localizedError.category}
+              </span>
+            )}
+          </div>
+          <span className="text-sm font-medium text-foreground">{localizedError.summary}</span>
+          {localizedError.hint && (
+            <span className="text-xs text-muted-foreground">{localizedError.hint}</span>
+          )}
+          {localizedError.matched && localizedError.rawMessage !== localizedError.summary && (
+            <details className="w-full text-left">
+              <summary className="cursor-pointer select-none text-center text-xs text-muted-foreground hover:text-foreground">
+                {t('query.result.rawErrorDetails', '查看原始报错详情')}
+              </summary>
+              <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-border bg-muted/40 p-2 font-mono text-xs text-muted-foreground">
+                {localizedError.rawMessage}
+              </pre>
+            </details>
+          )}
         </div>
       </div>
     );

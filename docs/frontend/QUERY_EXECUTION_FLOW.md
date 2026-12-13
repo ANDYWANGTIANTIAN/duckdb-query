@@ -156,7 +156,11 @@ POST /api/duckdb/federated-query {
   - 编辑器有高亮选区时，工具栏主按钮自动切换为「部分运行」（同步提供选区附近悬浮运行按钮与右键菜单），下拉保留「运行全部语句」；`Ctrl/Cmd+Enter` 优先运行选区或光标所在子语句，且**绝不覆盖**编辑器完整脚本。
   - 提交文本按分号（忽略字符串/注释/`$$` 块内分号）拆分后**串行执行**，每条语句带 `propagateError: true` 与 `batch: { batchId, statementIndex, statementTotal }`，遇首个错误（定位映射回编辑器绝对行列）或用户取消立即中止后续语句。
 - **槽位化并发控制**：每个结果槽（单结果槽 / 每条运行记录）由 `beginQueryExecution` 独立分配 `requestId` + `AbortController`；响应回来先查 `isStale`，**过期响应直接丢弃**（多记录并发刷新竞态修复）。
-- **列表式运行记录**（`DEFAULT_QUERY_RESULT_SETTINGS.retainQueryResults = true`，组件 `ResultPanel` 经 `ExecutionRecordsList` + `ExecutionLogView` + `ExecutionOverviewView` 渲染）：默认开启左侧可折叠「运行记录」栏（展示实时 `activeExecution` 进度、置顶与最新优先排序、搜索过滤、右键重跑/固定/清理）与右侧「结果 | 日志 | 概览」子视图；成功与失败均保留独立记录与日志，工作区级 `lastFailure` 仍支持 `retryLastFailure` 一键重跑。
+- **列表式运行记录**（`DEFAULT_QUERY_RESULT_SETTINGS.retainQueryResults = true`，组件 `ResultPanel` 经 `ExecutionRecordsList` + `ExecutionLogView` + `ExecutionOverviewView` 渲染）：默认开启左侧可折叠、支持鼠标拖拽或键盘方向键调整宽度并持久化至 `localStorage`（`duckquery.executionRecordsWidth`，双击手柄重置 `240px`）的「运行记录」栏（展示实时 `activeExecution` 进度、置顶与最新优先排序、支持悬停/双击/右键内联重命名 `customName` 并同步至搜索、概览与单/多 Sheet Excel 工作表名、重跑/固定/清理）与右侧「结果 | 日志 | 概览」子视图；成功与失败均保留独立记录与日志，工作区级 `lastFailure` 仍支持 `retryLastFailure` 一键重跑。
+- **SQL 补全引号修复、中文标点告警与三层报错中文化**：
+  - **引号感知补全**：`api/core/services/sql_autocomplete_service.py` 与 `frontend/src/Query/SQLQuery/monacoDuckDBCompletion.ts` 在未闭合双引号上下文中抑制关键字/运算符并消费 Monaco 自动配对的尾引号 `"`，消除 `"中文列名""` 重复引号。
+  - **SQL 语义中文/全角标点告警**：`SQLEditor.tsx` 与 `SQLChangePreviewDialog.tsx` 关闭 Monaco 内置 `unicodeHighlight`（因 DuckDB SQL 将 `"..."` 词法归类为 `identifier` 而非 `string`），由 `monacoChinesePunctuation.ts` 统一渲染 `.dq-sql-fullwidth-punct` 黄色方框高亮——完整闭合的 `"..."`、`'...'`、`$$...$$` 与注释内中文符号均不误报，被弯引号破坏定界的错误仍精准标出。
+  - **三层报错中文化与原文保留**：后端 `assert_no_dangerous_write`（`api/core/common/sql_syntax_diagnostics.py`）对词法错误、中文/全角标点、多语句与未识别语句开头返回纯英文结构化 `details.error_kind`、`sql_location` 与 `fullwidth_punctuation`（保留只读写保护拒绝文案）；前端 `frontend/src/utils/sqlErrorLocalizer.ts` 按「结构化 `error_kind`/错误码 → DuckDB 2.0 高频报错模式 → DuckDB 错误前缀」三层实时译为中文分类、摘要与排错建议，同步渲染于结果错误区（含可折叠「查看原始报错详情」）、日志、概览、Toast 与 Monaco 诊断提示；传给 AI 修复、引擎自愈横幅与日志复制的仍为原始英文报文。
 - 表预览（`QueryWorkspace.tsx` `handlePreview`）：`SELECT * FROM {qualifiedName} LIMIT {maxQueryRows}`——LIMIT 来自 `useAppConfig().maxQueryRows`（**不是**硬编码 10000），带 try/catch + `showErrorToast`。
 
 ### 同步查询取消（前后端全链路）
@@ -242,6 +246,7 @@ export function generateDatabaseAlias(connection: DatabaseConnection): string {
 
 ## 版本历史
 
+- **v2.6** (2026-12-13): 修复双引号中文列名自动补全末尾重复 `"` 与运算符误提示；关闭编辑器内置 `unicodeHighlight` 并以 `monacoChinesePunctuation.ts` 实现 SQL 语义中文/全角标点黄框高亮（`""`/`''`/`$$`/注释内不误报，弯引号破坏定界可识别）；后端补充结构化词法/语法诊断（`sql_syntax_diagnostics.py`）＋前端 `sqlErrorLocalizer.ts` 实现三层报错中文化且保留可折叠原文与 AI 修复输入；「运行记录」支持重命名并同步至概览/Excel Sheet 名及拖拽调整宽度并持久化
 - **v2.5** (2026-12-09): 对齐工作台交互升级——点击/双击表仅展开左侧底部 `TableDetailDrawer`（零全表扫描，DuckDB 隐藏分区 Tab，绝不覆盖 SQL）、悬停/详情一键复制默认格式化 SELECT/DDL、右键「打开预览 SQL」在脏草稿时新建 Tab、表右键支持导出 `.xlsx`；`TableSource.type` 补充 `'quack'`；补充划选「部分运行」与分号多语句串行执行；SQL 编辑器右键菜单支持亮/暗主题联动与中英文翻译；结果区改为默认开启的列表式「运行记录」（结果 / 日志 / 概览）
 - **v2.4** (2026-07-09): 「关键代码」改为结构描述+指针（旧代码块含已删除的 `'external'` 分支与硬编码 LIMIT）；新增同步取消全链路、槽位化竞态控制、联邦优化器/看门狗、异步结果表命名与 overwrite 守卫
 - **v2.3** (2026-06-02): 补充 AI 端点(契约 §9.2)、AI/LLM 配置、Demo(DuckDB-Wasm)旁路

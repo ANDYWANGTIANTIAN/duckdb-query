@@ -22,14 +22,24 @@ from core.common.enhanced_error_handler import get_error_handler
 from core.common.config_manager import config_manager
 from core.common.sql_identifiers import quote_identifier
 from core.common.sql_capabilities import (
+    has_side_effect_sql_tokens,
     is_managed_oracle_read_sql,
     is_read_only_sql,
+    is_single_statement,
+    tokenize_sql_with_error,
     uses_oracle_write_function,
 )
 from core.common.sql_error_location import (
     build_sql_error_details,
     duckdb_error_message,
     structured_duckdb_errors,
+)
+from core.common.sql_syntax_diagnostics import (
+    build_validation_error_details,
+    enrich_duckdb_error_with_punctuation_hint,
+    find_fullwidth_punctuation_issues,
+    location_from_char_range,
+    scan_sql_lexical_issue,
 )
 from core.common.timezone_utils import (
     format_storage_time_for_response,
@@ -157,6 +167,8 @@ def assert_no_dangerous_write(sql: str, save_as_table: Optional[str]) -> None:
     ``save_as_table`` only controls the server-owned CTAS wrapper; it never authorizes
     side effects in the user SQL itself. Existing direct CREATE TABLE support remains;
     CREATE SECRET/TRIGGER/EXTENSION REPOSITORY and session statements do not.
+    Syntax, lexical, and fullwidth-punctuation errors are classified specifically so users
+    are not shown a misleading write-operation error.
     """
     if is_read_only_sql(sql):
         return
@@ -164,8 +176,85 @@ def assert_no_dangerous_write(sql: str, save_as_table: Optional[str]) -> None:
         created_table, _if_not_exists = _main_table_create_target(sql)
         if created_table:
             return
+
+    tokens, token_error = tokenize_sql_with_error(sql)
+    if token_error is not None or not tokens:
+        lex_issue = scan_sql_lexical_issue(sql)
+        if lex_issue is not None:
+            raise APIValidationError(
+                lex_issue["message"],
+                details=build_validation_error_details(
+                    sql,
+                    location=lex_issue.get("location"),
+                    error_kind=lex_issue["kind"],
+                    fullwidth_issues=lex_issue.get("fullwidth_issues"),
+                ),
+            )
+        if token_error is not None:
+            raise APIValidationError(
+                f"SQL syntax error: {token_error}",
+                details=build_validation_error_details(
+                    sql,
+                    error_kind="sql_syntax_error",
+                ),
+            )
+        raise APIValidationError(
+            "Only queries and direct CREATE TABLE operations are supported on this endpoint."
+        )
+
+    non_paren_words = [
+        str(token.text).upper()
+        for token in tokens
+        if token.token_type != sqlglot.TokenType.L_PAREN
+    ]
+    starter_word = non_paren_words[0] if non_paren_words else ""
+    if (
+        uses_oracle_write_function(sql)
+        or has_side_effect_sql_tokens(tokens)
+        or starter_word in {"PRAGMA", "EXPLAIN"}
+    ):
+        raise APIValidationError(
+            "Only queries and direct CREATE TABLE operations are supported on this endpoint."
+        )
+
+    if not is_single_statement(sql):
+        fullwidth_issues = find_fullwidth_punctuation_issues(sql)
+        raise APIValidationError(
+            "Multiple SQL statements cannot be executed in a single request. "
+            "Please run one statement at a time.",
+            details=build_validation_error_details(
+                sql,
+                error_kind="multiple_statements",
+                fullwidth_issues=fullwidth_issues or None,
+            ),
+        )
+
+    lex_issue = scan_sql_lexical_issue(sql)
+    if lex_issue is not None:
+        raise APIValidationError(
+            lex_issue["message"],
+            details=build_validation_error_details(
+                sql,
+                location=lex_issue.get("location"),
+                error_kind=lex_issue["kind"],
+                fullwidth_issues=lex_issue.get("fullwidth_issues"),
+            ),
+        )
+
+    target_token = next(
+        (token for token in tokens if token.token_type != sqlglot.TokenType.L_PAREN),
+        tokens[0],
+    )
+    location = location_from_char_range(sql, target_token.start, target_token.end)
     raise APIValidationError(
-        "Only queries and direct CREATE TABLE operations are supported on this endpoint."
+        f'SQL syntax error near "{target_token.text}" at line {location["line"]}, '
+        f'column {location["column"]}: unrecognized statement starter '
+        "(expected SELECT, WITH, FROM, DESCRIBE, SHOW, SUMMARIZE, EXPLAIN, PIVOT, or CREATE TABLE).",
+        details=build_validation_error_details(
+            sql,
+            location=location,
+            error_kind="unrecognized_statement_starter",
+        ),
     )
 
 
@@ -701,6 +790,11 @@ def execute_duckdb_query(
             sql_query,
             query_id,
         )
+        safe_message = enrich_duckdb_error_with_punctuation_hint(
+            safe_message,
+            details,
+            request.sql,
+        )
         return error_json_response(
             500,
             MessageCode.QUERY_FAILED,
@@ -1188,6 +1282,11 @@ def execute_federated_query(
             request.sql,
             sql_query,
             query_id,
+        )
+        safe_message = enrich_duckdb_error_with_punctuation_hint(
+            safe_message,
+            details,
+            request.sql,
         )
         return error_json_response(
             500,
