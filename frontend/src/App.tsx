@@ -14,7 +14,6 @@ import {
   showErrorToast,
   showResponseToast
 } from "./utils/toastHelpers";
-import { toast } from "sonner";
 import useAppConfig from "./hooks/useAppConfig";
 import {
   Database,
@@ -48,8 +47,7 @@ import { MajorVersionNotice } from "./components/MajorVersionNotice";
 import { ShortcutProvider, useKeyboardShortcuts } from "./Settings/shortcuts";
 import type { SettingsSectionId } from "./Settings/SettingsPage";
 import { useAsyncTaskMonitor } from "./hooks/useAsyncTaskMonitor";
-import { useAiStatus } from "./hooks/useAiStatus";
-import { agentChatBus } from "./Query/SQLQuery/ai/agentChatBus";
+import { agentChatBus, useAgentChatBus } from "./Query/SQLQuery/ai/agentChatBus";
 import { queueWorkbenchCommand } from "./Query/workbenchCommands";
 import { QuackServicesPanel } from '@/Quack';
 
@@ -158,7 +156,7 @@ const AppInner: React.FC = () => {
 
   // 异步任务监控挂在应用级：任何页面都能收到完成提示，状态栏显示运行数
   const { runningCount: asyncRunning, totalCount: asyncTotal } = useAsyncTaskMonitor();
-  const aiStatus = useAiStatus("data_qa");
+  const { open: aiOpen } = useAgentChatBus();
   const requestPreview = useCallback((sql: string) => {
     setPreviewQuery(sql);
     setPreviewSequence((sequence) => sequence + 1);
@@ -194,22 +192,21 @@ const AppInner: React.FC = () => {
     [setCurrentTab]
   );
 
-  /** AI 助手：未配置模型时去设置页配置，否则在工作台右侧打开 / 关闭面板。 */
+  /** AI 助手：在工作台右侧打开 / 关闭 AI 对话面板（未配置模型时面板内提供一键前往设置入口）。 */
   const toggleAiAssistant = useCallback(
     (forceOpen?: boolean) => {
-      if (!aiStatus.configured) {
-        toast.info(t("settings.aiNeedsConfig", "先配置 AI 模型，才能使用 AI 助手"));
+      if (IS_DEMO) {
         openSettings("ai");
         return;
       }
       if (currentTab !== "queryworkbench") {
         setCurrentTab("queryworkbench");
-        agentChatBus.setOpen(true);
+        agentChatBus.setOpen(forceOpen ?? true);
         return;
       }
       agentChatBus.setOpen(forceOpen ?? !agentChatBus.getState().open);
     },
-    [aiStatus.configured, currentTab, openSettings, setCurrentTab, t]
+    [currentTab, openSettings, setCurrentTab]
   );
 
   const openAddData = useCallback(
@@ -505,6 +502,8 @@ const AppInner: React.FC = () => {
             onOpenDataSources={() => setCurrentTab("datasource")}
             asyncRunning={asyncRunning}
             onOpenAsyncTasks={() => runOnWorkbench(() => setAsyncTasksOpen(true))}
+            aiOpen={aiOpen}
+            onToggleAiAssistant={() => toggleAiAssistant()}
           />
         }
       >

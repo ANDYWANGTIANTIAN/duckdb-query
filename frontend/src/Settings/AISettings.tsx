@@ -276,6 +276,10 @@ export function AISettings() {
               aria-label={t('settings.ai.enable', '启用 AI')}
               className="border border-border data-[state=unchecked]:bg-muted"
             />
+            <Button size="sm" disabled={saving} onClick={handleSave}>
+              {saving && <Loader2 className="h-4 w-4 animate-spin mr-1" />}
+              {t('settings.ai.save', '保存')}
+            </Button>
           </div>}
       />
       <CardContent className="space-y-4 px-0 pb-0">
@@ -686,14 +690,14 @@ export function AISettings() {
               )}
               {piPlugin.isImporting
                 ? t('settings.ai.pi.importing', '导入校验中…')
-                : t('settings.ai.pi.importArchive', '导入离线安装包 (.zip)')}
+                : t('settings.ai.pi.importArchive', '导入离线安装包 (.zip / .tar.gz)')}
             </Button>
             <input
               ref={archiveInputRef}
               type="file"
-              accept=".zip"
+              accept=".zip,.tar.gz,.tgz"
               className="hidden"
-              aria-label={t('settings.ai.pi.importArchive', '导入离线安装包 (.zip)')}
+              aria-label={t('settings.ai.pi.importArchive', '导入离线安装包 (.zip / .tar.gz)')}
               onChange={handleImportArchive}
             />
 
@@ -751,7 +755,7 @@ export function AISettings() {
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   {t(
                     'settings.ai.pi.mirrorUrlHint',
-                    '留空则使用官方锁定版本地址；保存设置后将持久化供后续安装使用。',
+                    '留空则自动优先通过中国大陆可用加速镜像下载并回退官方源（均强制 SHA-256 校验）；也可填写自定义内网地址。',
                   )}
                 </p>
               </div>
@@ -770,7 +774,7 @@ export function AISettings() {
                 <p className="text-xs text-muted-foreground leading-relaxed">
                   {t(
                     'settings.ai.pi.importHint',
-                    '物理断网环境可直接选择预下载的 .zip 安装包，后端将自动校验并部署。',
+                    '物理断网环境可直接选择预下载的 .zip 或 .tar.gz 安装包，后端将自动校验并部署。',
                   )}
                 </p>
               </div>

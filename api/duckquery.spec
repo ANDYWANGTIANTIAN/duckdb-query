@@ -20,6 +20,7 @@ a = Analysis(
         # (api/prompts removed with the old nl2sql service — 1.3.0 agent profiles
         #  carry their prompts inline in core/services/ai_profiles.py.)
         *collect_data_files('openpyxl'),
+        *collect_data_files('certifi'),
         *(([(os.path.join(SPECPATH, 'assets', 'pi'), os.path.join('assets', 'pi'))])
           if os.path.isdir(os.path.join(SPECPATH, 'assets', 'pi')) else []),
     ],

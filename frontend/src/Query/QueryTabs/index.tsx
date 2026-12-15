@@ -1,7 +1,8 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Code, GitMerge, Layers, Table2, Plus, X, ScanSearch } from "lucide-react";
+import { Code, GitMerge, Layers, Table2, Plus, X, ScanSearch, Sparkles } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -794,6 +795,27 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
             </DropdownMenuContent>
           </DropdownMenu>
           {taskActions && <><span className="mx-1 h-4 w-px bg-border" />{taskActions}</>}
+          {!IS_DEMO && activeTabObj?.source?.type !== 'quack' && (
+            <>
+              <span className="mx-1 h-4 w-px bg-border" />
+              <Button
+                type="button"
+                variant={chatBus.open ? 'subtle' : 'quiet'}
+                size="sm"
+                className={cn(
+                  'h-7 gap-1.5 px-2 text-xs font-medium',
+                  chatBus.open && 'text-primary'
+                )}
+                onClick={() => agentChatBus.toggle()}
+                aria-pressed={chatBus.open}
+                aria-label={t('query.ai.assistant', 'AI 助手')}
+                title={t('query.ai.assistantTooltip', '打开 / 关闭右侧 AI 对话栏 (⌘L / Ctrl+L)')}
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                <span>{t('query.ai.assistant', 'AI 助手')}</span>
+              </Button>
+            </>
+          )}
           </div>
         </div>
 
@@ -816,7 +838,7 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
       </div>
 
       {/* 全局数据智能体:单例挂载,对话与滚动位置跨标签保留;经停靠位渲染到工作台右侧 */}
-      {chatStatus.configured && (
+      {!IS_DEMO && (
         <AiChatDrawer
           open={chatBus.open && activeTabObj?.source?.type !== 'quack'}
           onClose={() => agentChatBus.setOpen(false)}
@@ -829,6 +851,8 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
           currentSql={activeSql}
           currentSelection={chatBus.selectionByTab[activeTab as WorkbenchTabId] ?? null}
           lastExecution={chatBus.lastExecution}
+          configured={chatStatus.configured}
+          onOpenAiSettings={onOpenAiSettings}
           locale={aiLocale}
         />
       )}

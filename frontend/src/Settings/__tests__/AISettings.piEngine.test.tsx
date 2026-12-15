@@ -243,7 +243,7 @@ describe('AISettings Pi Advanced Agent Engine panel', () => {
     render(<AISettings />);
     await screen.findByText('高级 Agent 引擎（Pi）');
 
-    const fileInput = screen.getByLabelText('导入离线安装包 (.zip)');
+    const fileInput = screen.getByLabelText('导入离线安装包 (.zip / .tar.gz)');
     const zipFile = new File(['dummy'], 'pi-windows-x64.zip', { type: 'application/zip' });
     fireEvent.change(fileInput, { target: { files: [zipFile] } });
 

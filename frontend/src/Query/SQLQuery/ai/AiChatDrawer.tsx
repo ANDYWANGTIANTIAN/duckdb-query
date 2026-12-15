@@ -28,6 +28,7 @@ import {
   ShieldCheck,
   Brain,
   SlidersHorizontal,
+  Settings,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
@@ -107,7 +108,7 @@ export function ChatToggleButton({
       className={active ? 'bg-muted text-foreground' : undefined}
     >
       <Sparkles className="h-3.5 w-3.5" />
-      <span className="hidden @md:inline">AI</span>
+      <span className="hidden @sm:inline">{t('query.ai.assistant', 'AI 助手')}</span>
     </Button>
   );
 }
@@ -139,6 +140,10 @@ export interface AiChatDrawerProps {
   currentSelection?: AgentSelectionContext | null;
   /** 最近一次执行摘要（成功样例或报错） */
   lastExecution?: AgentLastExecutionContext | null;
+  /** AI 模型是否已完成配置（未配置时仍可展开右侧栏并展示一键去设置引导） */
+  configured?: boolean;
+  /** 跳转到「设置 → AI / 模型」 */
+  onOpenAiSettings?: () => void;
   locale?: 'zh' | 'en';
 }
 
@@ -731,6 +736,8 @@ export function AiChatDrawer({
   currentSql,
   currentSelection,
   lastExecution,
+  configured = true,
+  onOpenAiSettings,
   locale = 'zh',
 }: AiChatDrawerProps) {
   const { t } = useTranslation('common');
@@ -1368,6 +1375,10 @@ export function AiChatDrawer({
   };
 
   const send = async (override?: string) => {
+    if (!configured) {
+      onOpenAiSettings?.();
+      return;
+    }
     const text = (override ?? input).trim();
     if (!text || loading) return;
     if (text === '/fork' && activeSessionId) {
@@ -1798,7 +1809,27 @@ export function AiChatDrawer({
 
       {/* 消息区 */}
       <div ref={listRef} className="min-h-0 min-w-0 flex-1 space-y-3 overflow-auto p-3">
-        {messages.length === 0 && (
+        {!configured && (
+          <div className="rounded-lg border border-border bg-surface-elevated p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
+              <Sparkles className="h-4 w-4 text-primary shrink-0" />
+              <span>{t('query.ai.unconfiguredTitle', '尚未配置 AI 模型')}</span>
+            </div>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {t(
+                'query.ai.unconfiguredDesc',
+                '请在「设置 → AI / 模型」开启 AI、添加一个模型供应商（如 OpenAI / Anthropic / 内网兼容模型）并点击「保存」，即可开始对话。',
+              )}
+            </p>
+            {onOpenAiSettings && (
+              <Button type="button" size="sm" onClick={onOpenAiSettings} className="gap-1.5">
+                <Settings className="h-3.5 w-3.5" />
+                <span>{t('query.ai.openSettings', '前往 AI 设置')}</span>
+              </Button>
+            )}
+          </div>
+        )}
+        {configured && messages.length === 0 && (
           <div className="space-y-3">
             <p className="text-sm text-muted-foreground">{t('query.ai.emptyLead', '从当前 SQL 开始，或直接提问。')}</p>
             <div className="flex flex-col items-start gap-2">
@@ -2233,10 +2264,14 @@ export function AiChatDrawer({
                 else if (mentionCandidates.length) pickMention(mentionCandidates[0]);
                 else void send();
               }}
-              placeholder={t('query.ai.composerPlaceholder', '问数据智能体…')}
+              placeholder={
+                configured
+                  ? t('query.ai.composerPlaceholder', '问数据智能体…')
+                  : t('query.ai.unconfiguredTitle', '尚未配置 AI 模型')
+              }
               aria-label={t('query.ai.composerLabel', '向数据智能体提问')}
               className="min-h-0 resize-none border-0 bg-transparent p-1 leading-5 caret-primary focus-visible:ring-0 focus-visible:ring-offset-0"
-              disabled={loading}
+              disabled={loading || !configured}
             />
             <div className="mt-2 flex items-center justify-between gap-2">
               <Button
@@ -2244,6 +2279,7 @@ export function AiChatDrawer({
                 variant="quiet"
                 size="icon"
                 onClick={() => setActionsOpen((v) => !v)}
+                disabled={!configured}
                 title={t('query.ai.moreActions', '更多动作')}
                 aria-label={t('query.ai.moreActions', '更多动作')}
                 aria-expanded={actionsOpen}
@@ -2265,7 +2301,7 @@ export function AiChatDrawer({
                 <Button
                   type="button"
                   size="icon"
-                  disabled={!input.trim()}
+                  disabled={!configured || !input.trim()}
                   onClick={() => void send()}
                   title={t('query.ai.send', '发送')}
                   aria-label={t('query.ai.send', '发送')}

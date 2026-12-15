@@ -16,20 +16,22 @@ import os
 import platform
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 
 from core.common import crypto
 from core.common.paths import get_user_data_dir
@@ -40,16 +42,26 @@ logger = logging.getLogger(__name__)
 
 # ==================== Pinned Platform Asset Manifest ====================
 
-PI_EXPECTED_VERSION = "0.55.0"
+PI_EXPECTED_VERSION = "1.10.0"
 _MAX_ARCHIVE_BYTES = 512 * 1024 * 1024  # 512 MiB
 _MAX_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB
 _MAX_ARCHIVE_ENTRIES = 2048
 _DOWNLOAD_CHUNK_SIZE = 256 * 1024
-_DOWNLOAD_TIMEOUT_SECONDS = 60
+_DOWNLOAD_CONNECT_TIMEOUT_SECONDS = 15.0
+_DOWNLOAD_TIMEOUT_SECONDS = 60.0
 _VERIFY_BINARY_TIMEOUT_SECONDS = 15
 _VERIFY_LLM_TIMEOUT_SECONDS = 25
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ANTHROPIC_VERSION = "2023-06-01"
+
+# China mainland accessible GitHub Release acceleration proxies tried automatically
+# before falling back to direct github.com. Every download is verified against the
+# pinned official SHA-256 digest before extraction.
+CHINA_GITHUB_MIRROR_PREFIXES: Tuple[str, ...] = (
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+)
 
 
 @dataclass(frozen=True)
@@ -68,40 +80,60 @@ PLATFORM_ASSETS: Dict[str, PlatformAsset] = {
         platform_id="windows-x64",
         version=PI_EXPECTED_VERSION,
         default_url=(
-            f"https://github.com/earendil-works/pi-coding-agent/releases/download/"
+            f"https://github.com/earendil-works/pi/releases/download/"
             f"v{PI_EXPECTED_VERSION}/pi-windows-x64.zip"
         ),
-        sha256="",
+        sha256="ebfb395df6253aebf410f1efb27c8bc763d126b525f6a6b0adef6b952e5761cb",
+        binary_name="pi.exe",
+    ),
+    "windows-arm64": PlatformAsset(
+        platform_id="windows-arm64",
+        version=PI_EXPECTED_VERSION,
+        default_url=(
+            f"https://github.com/earendil-works/pi/releases/download/"
+            f"v{PI_EXPECTED_VERSION}/pi-windows-arm64.zip"
+        ),
+        sha256="28cd1c08118f53f643067af6f10b035cfa23138613da4356f67543400ed6f527",
         binary_name="pi.exe",
     ),
     "darwin-arm64": PlatformAsset(
         platform_id="darwin-arm64",
         version=PI_EXPECTED_VERSION,
         default_url=(
-            f"https://github.com/earendil-works/pi-coding-agent/releases/download/"
-            f"v{PI_EXPECTED_VERSION}/pi-darwin-arm64.zip"
+            f"https://github.com/earendil-works/pi/releases/download/"
+            f"v{PI_EXPECTED_VERSION}/pi-darwin-arm64.tar.gz"
         ),
-        sha256="",
+        sha256="f62b267c3f5a47b5cf2c560f883b599f530be1729e5a33b4df4769e9b32b1f8f",
         binary_name="pi",
     ),
     "darwin-x64": PlatformAsset(
         platform_id="darwin-x64",
         version=PI_EXPECTED_VERSION,
         default_url=(
-            f"https://github.com/earendil-works/pi-coding-agent/releases/download/"
-            f"v{PI_EXPECTED_VERSION}/pi-darwin-x64.zip"
+            f"https://github.com/earendil-works/pi/releases/download/"
+            f"v{PI_EXPECTED_VERSION}/pi-darwin-x64.tar.gz"
         ),
-        sha256="",
+        sha256="ef00212bb6347f81c9c0ab1fde4d07ba958ffb26078e07e6c6202ab1907fe4e6",
         binary_name="pi",
     ),
     "linux-x64": PlatformAsset(
         platform_id="linux-x64",
         version=PI_EXPECTED_VERSION,
         default_url=(
-            f"https://github.com/earendil-works/pi-coding-agent/releases/download/"
-            f"v{PI_EXPECTED_VERSION}/pi-linux-x64.zip"
+            f"https://github.com/earendil-works/pi/releases/download/"
+            f"v{PI_EXPECTED_VERSION}/pi-linux-x64.tar.gz"
         ),
-        sha256="",
+        sha256="9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82",
+        binary_name="pi",
+    ),
+    "linux-arm64": PlatformAsset(
+        platform_id="linux-arm64",
+        version=PI_EXPECTED_VERSION,
+        default_url=(
+            f"https://github.com/earendil-works/pi/releases/download/"
+            f"v{PI_EXPECTED_VERSION}/pi-linux-arm64.tar.gz"
+        ),
+        sha256="8a481b3a167f8442813e2263b1f6025a99480ac39b1d02f841b4627a8b2aaaba",
         binary_name="pi",
     ),
 }
@@ -129,11 +161,12 @@ class PiPluginError(RuntimeError):
 def get_platform_key() -> str:
     """Resolve the current OS/arch key matching PLATFORM_ASSETS."""
     machine = (platform.machine() or "").lower()
+    is_arm = machine in ("arm64", "aarch64")
     if sys.platform.startswith("win"):
-        return "windows-x64"
+        return "windows-arm64" if is_arm else "windows-x64"
     if sys.platform == "darwin":
-        return "darwin-arm64" if machine in ("arm64", "aarch64") else "darwin-x64"
-    return "linux-x64"
+        return "darwin-arm64" if is_arm else "darwin-x64"
+    return "linux-arm64" if is_arm else "linux-x64"
 
 
 def get_platform_asset() -> PlatformAsset:
@@ -384,16 +417,20 @@ def ensure_pi_assets_seeded() -> Dict[str, Any]:
     if not is_pi_installed():
         prebuilt_dir = bundled_dir / "prebuilt"
         if prebuilt_dir.is_dir():
-            zips = sorted(prebuilt_dir.glob("*.zip"))
-            if zips:
+            archives = sorted(
+                p
+                for p in prebuilt_dir.iterdir()
+                if p.is_file() and (p.name.endswith(".zip") or p.name.endswith(".tar.gz") or p.name.endswith(".tgz"))
+            )
+            if archives:
                 try:
                     import_offline_archive(
-                        zips[0].read_bytes(),
-                        filename=zips[0].name,
+                        archives[0].read_bytes(),
+                        filename=archives[0].name,
                         source="bundled",
                     )
                 except Exception as exc:
-                    logger.warning("Failed to seed prebuilt Pi archive %s: %s", zips[0].name, exc)
+                    logger.warning("Failed to seed prebuilt Pi archive %s: %s", archives[0].name, exc)
 
     return {
         "seeded_ext": seeded_ext,
@@ -517,12 +554,11 @@ def get_status() -> Dict[str, Any]:
     }
 
 
-# ==================== Safe Archive Import (Offline .zip) ====================
+# ==================== Safe Archive Import (Offline .zip / .tar.gz) ====================
 
 
-def _validate_zip_member(info: zipfile.ZipInfo, staging_root: Path) -> Path:
-    """Validate a zip entry against Zip Slip path traversal and symlink attacks."""
-    raw_name = info.filename
+def _validate_archive_entry_path(raw_name: str, staging_root: Path) -> Path:
+    """Validate an archive entry path against Zip/Tar Slip path traversal attacks."""
     if not raw_name or "\x00" in raw_name:
         raise PiPluginError(
             "Archive contains an invalid entry name",
@@ -552,16 +588,8 @@ def _validate_zip_member(info: zipfile.ZipInfo, staging_root: Path) -> Path:
             status_code=400,
         )
 
-    # Reject symlinks embedded in zip metadata.
-    mode = (info.external_attr >> 16) & 0o170000
-    if mode == stat.S_IFLNK:
-        raise PiPluginError(
-            f"Archive entry is a symbolic link and is not allowed: {raw_name}",
-            code="ZIP_SLIP_REJECTED",
-            status_code=400,
-        )
-
-    target = (staging_root / Path(*posix_path.parts)).resolve()
+    clean_parts = [part for part in posix_path.parts if part not in ("", ".")]
+    target = (staging_root / Path(*clean_parts)).resolve() if clean_parts else staging_root.resolve()
     root_resolved = staging_root.resolve()
     try:
         target.relative_to(root_resolved)
@@ -572,6 +600,136 @@ def _validate_zip_member(info: zipfile.ZipInfo, staging_root: Path) -> Path:
             status_code=400,
         ) from exc
     return target
+
+
+def _validate_zip_member(info: zipfile.ZipInfo, staging_root: Path) -> Path:
+    """Validate a zip entry against Zip Slip path traversal and symlink attacks."""
+    raw_name = info.filename
+    target = _validate_archive_entry_path(raw_name, staging_root)
+
+    # Reject symlinks embedded in zip metadata.
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode == stat.S_IFLNK:
+        raise PiPluginError(
+            f"Archive entry is a symbolic link and is not allowed: {raw_name}",
+            code="ZIP_SLIP_REJECTED",
+            status_code=400,
+        )
+    return target
+
+
+def _validate_tar_member(member: tarfile.TarInfo, staging_root: Path) -> Path:
+    """Validate a tar entry against Tar Slip path traversal and symlink/device attacks."""
+    raw_name = member.name
+    target = _validate_archive_entry_path(raw_name, staging_root)
+    if member.issym() or member.islnk():
+        raise PiPluginError(
+            f"Archive entry is a link and is not allowed: {raw_name}",
+            code="ZIP_SLIP_REJECTED",
+            status_code=400,
+        )
+    if not (member.isdir() or member.isfile()):
+        raise PiPluginError(
+            f"Archive entry uses an unsupported file type: {raw_name}",
+            code="ZIP_SLIP_REJECTED",
+            status_code=400,
+        )
+    return target
+
+
+def _extract_zip_archive(archive_bytes: bytes, staging_root: Path) -> None:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(archive_bytes))
+    except zipfile.BadZipFile as exc:
+        raise PiPluginError(
+            "Invalid zip archive file",
+            code="INVALID_ARCHIVE",
+            status_code=400,
+        ) from exc
+
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > _MAX_ARCHIVE_ENTRIES:
+            raise PiPluginError(
+                "Archive contains too many entries",
+                code="INVALID_ARCHIVE",
+                status_code=400,
+            )
+
+        total_uncompressed = 0
+        for info in infos:
+            target = _validate_zip_member(info, staging_root)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_uncompressed += max(info.file_size, 0)
+            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
+                raise PiPluginError(
+                    "Archive uncompressed size exceeds safety limit",
+                    code="INVALID_ARCHIVE",
+                    status_code=400,
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_stream, target.open("wb") as dst_stream:
+                shutil.copyfileobj(src_stream, dst_stream)
+
+
+def _extract_tar_archive(archive_bytes: bytes, staging_root: Path) -> None:
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*")
+    except (tarfile.TarError, OSError) as exc:
+        raise PiPluginError(
+            "Invalid tar.gz archive file",
+            code="INVALID_ARCHIVE",
+            status_code=400,
+        ) from exc
+
+    with tf:
+        members = tf.getmembers()
+        if len(members) > _MAX_ARCHIVE_ENTRIES:
+            raise PiPluginError(
+                "Archive contains too many entries",
+                code="INVALID_ARCHIVE",
+                status_code=400,
+            )
+
+        total_uncompressed = 0
+        for member in members:
+            target = _validate_tar_member(member, staging_root)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_uncompressed += max(member.size, 0)
+            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
+                raise PiPluginError(
+                    "Archive uncompressed size exceeds safety limit",
+                    code="INVALID_ARCHIVE",
+                    status_code=400,
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                continue
+            with extracted, target.open("wb") as dst_stream:
+                shutil.copyfileobj(extracted, dst_stream)
+
+
+def _extract_archive(archive_bytes: bytes, filename: str, staging_root: Path) -> None:
+    """Extract either a .zip or .tar.gz/.tgz archive safely into staging_root."""
+    lower_name = (filename or "").lower()
+    is_zip_magic = archive_bytes[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+    is_gzip_magic = archive_bytes[:2] == b"\x1f\x8b"
+    if is_zip_magic or (not is_gzip_magic and zipfile.is_zipfile(io.BytesIO(archive_bytes))):
+        _extract_zip_archive(archive_bytes, staging_root)
+        return
+    if is_gzip_magic or lower_name.endswith((".tar.gz", ".tgz", ".tar")):
+        _extract_tar_archive(archive_bytes, staging_root)
+        return
+    raise PiPluginError(
+        "Unsupported or corrupted archive file (expected .zip or .tar.gz)",
+        code="INVALID_ARCHIVE",
+        status_code=400,
+    )
 
 
 def _probe_binary_version(binary_path: Path) -> Tuple[bool, Optional[str], str]:
@@ -634,9 +792,9 @@ def import_offline_archive(
     expected_sha256: Optional[str] = None,
     source: str = "offline_import",
 ) -> Dict[str, Any]:
-    """Validate and install a Pi offline ``.zip`` archive into ``<UserData>/plugins/pi/``.
+    """Validate and install a Pi offline ``.zip`` or ``.tar.gz`` archive into ``<UserData>/plugins/pi/``.
 
-    Enforces Zip Slip protection, optional SHA-256 verification, executable
+    Enforces Zip/Tar Slip protection, optional SHA-256 verification, executable
     permissions on POSIX, asset seeding, and atomic ``manifest.json`` update.
     """
     if not archive_bytes:
@@ -662,42 +820,10 @@ def import_offline_archive(
             details={"expected": normalized_expected, "actual": archive_sha256},
         )
 
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(archive_bytes))
-    except zipfile.BadZipFile as exc:
-        raise PiPluginError(
-            "Invalid zip archive file",
-            code="INVALID_ARCHIVE",
-            status_code=400,
-        ) from exc
-
     binary_name = get_pi_binary_name()
-    with zf, tempfile.TemporaryDirectory(prefix="pi_import_") as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="pi_import_") as tmp_dir:
         staging_root = Path(tmp_dir)
-        infos = zf.infolist()
-        if len(infos) > _MAX_ARCHIVE_ENTRIES:
-            raise PiPluginError(
-                "Archive contains too many entries",
-                code="INVALID_ARCHIVE",
-                status_code=400,
-            )
-
-        total_uncompressed = 0
-        for info in infos:
-            target = _validate_zip_member(info, staging_root)
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            total_uncompressed += max(info.file_size, 0)
-            if total_uncompressed > _MAX_UNCOMPRESSED_BYTES:
-                raise PiPluginError(
-                    "Archive uncompressed size exceeds safety limit",
-                    code="INVALID_ARCHIVE",
-                    status_code=400,
-                )
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with zf.open(info, "r") as src_stream, target.open("wb") as dst_stream:
-                shutil.copyfileobj(src_stream, dst_stream)
+        _extract_archive(archive_bytes, filename, staging_root)
 
         extracted_binary = _find_extracted_binary(staging_root, binary_name)
         if extracted_binary is None:
@@ -755,75 +881,157 @@ def import_offline_archive(
 # ==================== Background HTTP(S) Download ====================
 
 
-def _download_worker(task_id: str, url: str, expected_sha256: Optional[str]) -> None:
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build an SSLContext using certifi CA bundle when available.
+
+    Prevents ``CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate``
+    on macOS Python installers and PyInstaller frozen desktop bundles where
+    OpenSSL's default CA store path may be missing.
+    """
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "DuckQuery-CPA-Workbench/1.0"})
-        with urllib.request.urlopen(req, timeout=_DOWNLOAD_TIMEOUT_SECONDS) as resp:
-            content_length_raw = resp.headers.get("Content-Length")
-            bytes_total = int(content_length_raw) if (content_length_raw and content_length_raw.isdigit()) else 0
-            if bytes_total > _MAX_ARCHIVE_BYTES:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and Path(cafile).is_file():
+            return ssl.create_default_context(cafile=cafile)
+    except Exception:
+        pass
+    return ssl.create_default_context()
+
+
+def _build_download_candidates(validated_url: str, is_custom_url: bool) -> List[str]:
+    """Build ordered candidate download URLs with China mainland mirror fallback.
+
+    For the default GitHub Release asset URL, China-accessible mirror proxies are
+    tried first and then direct GitHub, with strict SHA-256 verification ensuring
+    archive integrity regardless of mirror.
+    """
+    is_github_url = validated_url.startswith("https://github.com/")
+    if not is_github_url:
+        return [validated_url]
+
+    mirror_urls = [f"{prefix}{validated_url}" for prefix in CHINA_GITHUB_MIRROR_PREFIXES]
+    if is_custom_url:
+        return [validated_url, *mirror_urls]
+    return [*mirror_urls, validated_url]
+
+
+def _download_single_candidate(
+    client: httpx.Client,
+    task_id: str,
+    candidate_url: str,
+    label: str,
+) -> bytes:
+    with client.stream(
+        "GET",
+        candidate_url,
+        headers={"User-Agent": "DuckQuery-CPA-Workbench/1.0"},
+    ) as resp:
+        if resp.status_code >= 400:
+            raise PiPluginError(
+                f"HTTP {resp.status_code} from {label}",
+                code="DOWNLOAD_FAILED",
+                status_code=502,
+            )
+
+        content_length_raw = resp.headers.get("Content-Length")
+        bytes_total = (
+            int(content_length_raw)
+            if (content_length_raw and content_length_raw.isdigit())
+            else 0
+        )
+        if bytes_total > _MAX_ARCHIVE_BYTES:
+            raise PiPluginError(
+                "Remote archive exceeds maximum allowed size (512 MiB)",
+                code="FILE_TOO_LARGE",
+                status_code=400,
+            )
+
+        buffer = io.BytesIO()
+        bytes_done = 0
+        _set_install_progress(
+            status="downloading",
+            progress_pct=0,
+            bytes_done=0,
+            bytes_total=bytes_total,
+            message=f"Downloading Pi plugin archive ({label})...",
+            task_id=task_id,
+        )
+
+        for chunk in resp.iter_bytes(chunk_size=_DOWNLOAD_CHUNK_SIZE):
+            if not chunk:
+                continue
+            bytes_done += len(chunk)
+            if bytes_done > _MAX_ARCHIVE_BYTES:
                 raise PiPluginError(
                     "Remote archive exceeds maximum allowed size (512 MiB)",
                     code="FILE_TOO_LARGE",
                     status_code=400,
                 )
-
-            buffer = io.BytesIO()
-            bytes_done = 0
+            buffer.write(chunk)
+            pct = int(min(90, (bytes_done * 90) // bytes_total)) if bytes_total > 0 else 50
             _set_install_progress(
                 status="downloading",
-                progress_pct=0,
-                bytes_done=0,
+                progress_pct=pct,
+                bytes_done=bytes_done,
                 bytes_total=bytes_total,
-                message="Downloading Pi plugin archive...",
+                message=f"Downloading Pi plugin archive ({label})...",
                 task_id=task_id,
             )
+        return buffer.getvalue()
 
-            while True:
-                chunk = resp.read(_DOWNLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-                bytes_done += len(chunk)
-                if bytes_done > _MAX_ARCHIVE_BYTES:
-                    raise PiPluginError(
-                        "Remote archive exceeds maximum allowed size (512 MiB)",
-                        code="FILE_TOO_LARGE",
-                        status_code=400,
-                    )
-                buffer.write(chunk)
-                pct = int(min(90, (bytes_done * 90) // bytes_total)) if bytes_total > 0 else 50
+
+def _download_worker(
+    task_id: str,
+    candidate_urls: List[str],
+    expected_sha256: Optional[str],
+) -> None:
+    errors: List[str] = []
+    timeout = httpx.Timeout(
+        connect=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+        read=_DOWNLOAD_TIMEOUT_SECONDS,
+        write=30.0,
+        pool=_DOWNLOAD_CONNECT_TIMEOUT_SECONDS,
+    )
+    ssl_ctx = _build_ssl_context()
+
+    with httpx.Client(
+        follow_redirects=True,
+        verify=ssl_ctx,
+        timeout=timeout,
+    ) as client:
+        for idx, candidate_url in enumerate(candidate_urls):
+            parsed = urllib.parse.urlparse(candidate_url)
+            host_label = parsed.netloc or f"source #{idx + 1}"
+            try:
+                payload = _download_single_candidate(client, task_id, candidate_url, host_label)
                 _set_install_progress(
-                    status="downloading",
-                    progress_pct=pct,
-                    bytes_done=bytes_done,
-                    bytes_total=bytes_total,
-                    message="Downloading Pi plugin archive...",
+                    status="verifying",
+                    progress_pct=95,
+                    bytes_done=len(payload),
+                    bytes_total=len(payload),
+                    message="Verifying archive integrity and extracting Pi binary...",
                     task_id=task_id,
                 )
+                archive_name = Path(parsed.path).name or "pi-plugin.zip"
+                import_offline_archive(
+                    payload,
+                    filename=archive_name,
+                    expected_sha256=expected_sha256,
+                    source=candidate_url,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Pi plugin download attempt failed (%s): %s", candidate_url, exc)
+                errors.append(f"{host_label}: {exc}")
 
-            _set_install_progress(
-                status="verifying",
-                progress_pct=95,
-                bytes_done=bytes_done,
-                bytes_total=bytes_total or bytes_done,
-                message="Verifying archive integrity and extracting Pi binary...",
-                task_id=task_id,
-            )
-            archive_name = Path(urllib.parse.urlparse(url).path).name or "pi-plugin.zip"
-            import_offline_archive(
-                buffer.getvalue(),
-                filename=archive_name,
-                expected_sha256=expected_sha256,
-                source=url,
-            )
-    except Exception as exc:
-        logger.warning("Pi plugin download failed (%s): %s", url, exc)
-        _set_install_progress(
-            status="error",
-            progress_pct=0,
-            message=f"Install failed: {exc}",
-            task_id=task_id,
-        )
+    summary = "; ".join(errors[-2:]) if errors else "No download mirror reachable"
+    _set_install_progress(
+        status="error",
+        progress_pct=0,
+        message=f"Install failed ({summary})",
+        task_id=task_id,
+    )
 
 
 def start_install(
@@ -832,20 +1040,23 @@ def start_install(
 ) -> Dict[str, Any]:
     """Start an asynchronous background download & installation of the Pi plugin."""
     asset = get_platform_asset()
-    resolved_url = source_url
+    resolved_url = source_url.strip() if isinstance(source_url, str) and source_url.strip() else None
+    is_custom_url = bool(resolved_url)
     if not resolved_url:
         try:
             saved_url = ai_config.load_ai_settings().get("pi_plugin_source_url")
             if isinstance(saved_url, str) and saved_url.strip():
                 resolved_url = saved_url.strip()
+                is_custom_url = True
         except Exception:
             pass
     if not resolved_url:
         resolved_url = asset.default_url
 
     validated_url = _validate_download_url(resolved_url)
+    candidate_urls = _build_download_candidates(validated_url, is_custom_url=is_custom_url)
     normalized_sha = _normalize_sha256(expected_sha256)
-    if normalized_sha is None and not source_url and asset.sha256:
+    if normalized_sha is None and not is_custom_url and asset.sha256:
         normalized_sha = asset.sha256.lower()
 
     with _progress_lock:
@@ -868,7 +1079,7 @@ def start_install(
 
     thread = threading.Thread(
         target=_download_worker,
-        args=(task_id, validated_url, normalized_sha),
+        args=(task_id, candidate_urls, normalized_sha),
         daemon=True,
         name=f"pi-plugin-install-{task_id}",
     )
@@ -881,8 +1092,6 @@ def start_install(
 
 def _probe_model_tool_call() -> Tuple[bool, int, str]:
     """Send a minimal tool_call probe to the active LLM provider."""
-    import httpx
-
     cfg = ai_config.load_ai_settings()
     resolved = ai_config.resolve_feature(cfg, "data_qa")
     provider = resolved.get("provider")

@@ -7,6 +7,7 @@ import io
 import os
 import stat
 import sys
+import tarfile
 import time
 import zipfile
 from pathlib import Path
@@ -24,7 +25,7 @@ from routers.ai_plugin import router as ai_plugin_router
 def _make_fake_binary_bytes() -> bytes:
     if sys.platform.startswith("win"):
         return b"MZ-fake-pi-binary"
-    return b"#!/bin/sh\necho 'pi 0.55.0'\n"
+    return b"#!/bin/sh\necho 'pi 1.10.0'\n"
 
 
 def _build_zip(entries: dict[str, bytes]) -> bytes:
@@ -32,6 +33,16 @@ def _build_zip(entries: dict[str, bytes]) -> bytes:
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, data in entries.items():
             zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def _build_tar_gz(entries: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
 
@@ -179,18 +190,52 @@ def test_start_install_validates_url_scheme():
         assert exc_info.value.code == "VALIDATION_ERROR"
 
 
-def test_start_install_background_download_completes():
+def test_import_tar_gz_and_rejects_tar_slip():
     binary_name = pi_plugin_manager.get_pi_binary_name()
-    archive = _build_zip({binary_name: _make_fake_binary_bytes()})
-    expected_sha = hashlib.sha256(archive).hexdigest()
+    evil_tar = _build_tar_gz({"../escape.txt": b"evil", binary_name: b"x"})
+    with pytest.raises(PiPluginError) as exc_info:
+        pi_plugin_manager.import_offline_archive(evil_tar, filename="evil.tar.gz")
+    assert exc_info.value.code == "ZIP_SLIP_REJECTED"
 
-    class _FakeResp:
-        def __init__(self, payload: bytes) -> None:
-            self._stream = io.BytesIO(payload)
+    good_tar = _build_tar_gz({f"pi-v1.10.0/{binary_name}": _make_fake_binary_bytes()})
+    good_sha = hashlib.sha256(good_tar).hexdigest()
+    status = pi_plugin_manager.import_offline_archive(
+        good_tar,
+        filename="pi-darwin-arm64.tar.gz",
+        expected_sha256=good_sha,
+    )
+    assert status["installed"] is True
+    assert status["sha256_ok"] is True
+
+
+def test_build_download_candidates_uses_china_mirrors_first():
+    github_url = "https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-windows-x64.zip"
+    default_candidates = pi_plugin_manager._build_download_candidates(github_url, is_custom_url=False)
+    assert default_candidates[-1] == github_url
+    assert len(default_candidates) == len(pi_plugin_manager.CHINA_GITHUB_MIRROR_PREFIXES) + 1
+    assert default_candidates[0].startswith(pi_plugin_manager.CHINA_GITHUB_MIRROR_PREFIXES[0])
+
+    custom_intranet = "https://intranet.local/pi/pi-windows-x64.zip"
+    assert pi_plugin_manager._build_download_candidates(custom_intranet, is_custom_url=True) == [
+        custom_intranet
+    ]
+
+
+def test_start_install_background_download_completes_with_mirror_fallback():
+    binary_name = pi_plugin_manager.get_pi_binary_name()
+    archive = _build_tar_gz({binary_name: _make_fake_binary_bytes()})
+    expected_sha = hashlib.sha256(archive).hexdigest()
+    seen_urls: list[str] = []
+
+    class _FakeStreamResp:
+        def __init__(self, status_code: int, payload: bytes) -> None:
+            self.status_code = status_code
+            self._payload = payload
             self.headers = {"Content-Length": str(len(payload))}
 
-        def read(self, size: int = -1) -> bytes:
-            return self._stream.read(size)
+        def iter_bytes(self, chunk_size: int = 65536):
+            for idx in range(0, len(self._payload), chunk_size):
+                yield self._payload[idx : idx + chunk_size]
 
         def __enter__(self):
             return self
@@ -198,9 +243,26 @@ def test_start_install_background_download_completes():
         def __exit__(self, *args):
             return False
 
-    with patch("urllib.request.urlopen", return_value=_FakeResp(archive)):
+    class _FakeClient:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        def stream(self, _method: str, url: str, **_kwargs):
+            seen_urls.append(url)
+            # Simulate first mirror returning 502 and second mirror succeeding
+            if len(seen_urls) == 1:
+                return _FakeStreamResp(502, b"bad gateway")
+            return _FakeStreamResp(200, archive)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch("core.services.pi_plugin_manager.httpx.Client", _FakeClient):
         started = pi_plugin_manager.start_install(
-            source_url="https://intranet.local/pi/pi-linux-x64.zip",
+            source_url="https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz",
             expected_sha256=expected_sha,
         )
         assert started["status"] == "downloading"
@@ -216,6 +278,7 @@ def test_start_install_background_download_completes():
     final_progress = pi_plugin_manager.get_install_progress()
     assert final_progress["status"] == "ready"
     assert final_progress["progress_pct"] == 100
+    assert len(seen_urls) == 2
     assert pi_plugin_manager.is_pi_installed() is True
 
 

@@ -1,6 +1,6 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import { Database, Github, Languages, Loader2, Moon, Sun } from "lucide-react";
+import { Database, Github, Languages, Loader2, Moon, Sparkles, Sun } from "lucide-react";
 
 import { IS_DEMO } from "@/demo/isDemo";
 import { useDuckDBCapabilities } from "@/hooks/useDuckDBCapabilities";
@@ -18,6 +18,8 @@ interface StatusBarProps {
   onOpenDataSources: () => void;
   asyncRunning: number;
   onOpenAsyncTasks: () => void;
+  aiOpen?: boolean;
+  onToggleAiAssistant?: () => void;
 }
 
 const itemClass =
@@ -73,6 +75,8 @@ const StatusBar: React.FC<StatusBarProps> = ({
   onOpenDataSources,
   asyncRunning,
   onOpenAsyncTasks,
+  aiOpen = false,
+  onToggleAiAssistant,
 }) => {
   const { t } = useTranslation("common");
   const { getShortcutForAction } = useShortcuts();
@@ -95,6 +99,19 @@ const StatusBar: React.FC<StatusBarProps> = ({
         </button>
       )}
       <div className="flex-1" />
+      {!IS_DEMO && onToggleAiAssistant && (
+        <button
+          type="button"
+          className={cn(buttonClass, aiOpen && "bg-surface-hover text-foreground font-medium")}
+          onClick={onToggleAiAssistant}
+          aria-pressed={aiOpen}
+          aria-label={t("query.ai.assistant", "AI 助手")}
+          title={t("query.ai.assistantTooltip", "打开 / 关闭右侧 AI 对话栏 (⌘L / Ctrl+L)")}
+        >
+          <Sparkles className="h-3 w-3" />
+          {t("query.ai.assistant", "AI 助手")}
+        </button>
+      )}
       <button
         type="button"
         className={buttonClass}
