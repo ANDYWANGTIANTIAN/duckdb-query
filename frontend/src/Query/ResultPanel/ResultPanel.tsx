@@ -4,7 +4,7 @@
 
 import React, { useState, useCallback, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Database, AlertCircle, Loader2, Sparkles } from 'lucide-react';
+import { Database, AlertCircle, Loader2, Sparkles, MessageSquare, GitCompareArrows } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   exportQueryResults,
@@ -29,6 +29,8 @@ import { pickSavePath } from '@/desktop/saveLocal';
 import { Button } from '@/components/ui/button';
 import { SQLHighlight } from '@/components/SQLHighlight';
 import { useAiEnabled } from '@/hooks/useAiEnabled';
+import { SQLChangePreviewDialog } from '@/Query/SQLQuery/ai/SQLChangePreviewDialog';
+import { agentChatBus } from '@/Query/SQLQuery/ai/agentChatBus';
 
 /** repair_sql 的 result 形状(= 旧 ErrorFixResult:结构不变)。 */
 interface RepairResult {
@@ -363,6 +365,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   const aiEnabled = useAiEnabled();
   const [aiFix, setAiFix] = useState<RepairResult | null>(null);
   const [aiFixing, setAiFixing] = useState(false);
+  const [repairPreviewOpen, setRepairPreviewOpen] = useState(false);
 
   // 图表数据源（多页用激活 tab,单槽用外层),供单/多页两条渲染路径共用
   const aiLocale: 'zh' | 'en' = i18n.language?.startsWith('zh') ? 'zh' : 'en';
@@ -376,6 +379,14 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   React.useEffect(() => {
     if (viewRequest) setResultView(viewRequest.view);
   }, [viewRequest]);
+  React.useEffect(
+    () =>
+      agentChatBus.registerChartOpener(() => {
+        setActiveDetailTab('result');
+        setResultView('chart');
+      }),
+    [],
+  );
 
   const activeError = useMultiTabGrids ? (activeTab?.result.error ?? null) : error;
   React.useEffect(() => {
@@ -383,6 +394,7 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
   }, [activeResultTabId]);
   React.useEffect(() => {
     setAiFix(null);
+    setRepairPreviewOpen(false);
   }, [activeResultTabId, effectiveSQL, effectiveSource?.type, activeError]);
   const showMetrics = chartRows.length === 1 && chartColumns.length > 0
     && chartColumns.every((column) => !/JSON|VARIANT|STRUCT|MAP|UNION|\[/.test(column.type.toUpperCase()));
@@ -851,24 +863,82 @@ export const ResultPanel: React.FC<ResultPanelProps> = ({
             </details>
           )}
           {aiEnabled && effectiveSQL && effectiveSource?.type !== 'quack' && (
-            <Button variant="outline" size="sm" disabled={aiFixing} onClick={runAiFix}>
-              {aiFixing ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Sparkles className="h-4 w-4" />
-              )}
-              <span className="ml-1">{t('query.result.aiExplainFix', 'AI 解释并修复')}</span>
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button variant="outline" size="sm" disabled={aiFixing} onClick={runAiFix}>
+                {aiFixing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                <span className="ml-1">{t('query.result.aiExplainFix', 'AI 解释并修复')}</span>
+              </Button>
+              <Button
+                variant="subtle"
+                size="sm"
+                onClick={() => {
+                  const escalatePrompt = t(
+                    'query.ai.resultEscalatePrompt',
+                    '以下 SQL 执行失败，请帮我排查原因并给出修复方案：\n```sql\n{{sql}}\n```\n错误信息：{{error}}',
+                    {
+                      sql: effectiveSQL.trim(),
+                      error: targetError.message,
+                    },
+                  );
+                  agentChatBus.openChatWithPrompt({
+                    prompt: escalatePrompt,
+                    autoSend: true,
+                  });
+                }}
+              >
+                <MessageSquare className="h-4 w-4" />
+                <span className="ml-1">
+                  {t('query.ai.resultEscalateToChat', '转入右侧 AI 深入排查')}
+                </span>
+              </Button>
+            </div>
           )}
           {aiFix && effectiveSource?.type !== 'quack' && (
-            <div className="mt-1 w-full rounded-lg border p-3 text-left text-foreground">
+            <div className="mt-1 w-full rounded-lg border border-border p-3 text-left text-foreground">
               <p className="mb-2 whitespace-pre-wrap text-sm text-muted-foreground">
                 {aiFix.explanation}
               </p>
               {aiFix.fixed_sql && aiFix.safe && (
-                <SQLHighlight sql={aiFix.fixed_sql} minHeight="48px" maxHeight="200px" />
+                <div className="space-y-2">
+                  <SQLHighlight sql={aiFix.fixed_sql} minHeight="48px" maxHeight="200px" scrollable />
+                  <div className="flex justify-end">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setRepairPreviewOpen(true)}
+                    >
+                      <GitCompareArrows className="mr-1.5 h-3.5 w-3.5" />
+                      {t('query.ai.resultPreviewFix', '预览 Diff 并应用')}
+                    </Button>
+                  </div>
+                </div>
               )}
             </div>
+          )}
+          {repairPreviewOpen && aiFix?.fixed_sql && aiFix.safe && (
+            <SQLChangePreviewDialog
+              beforeSql={effectiveSQL || ''}
+              afterSql={aiFix.fixed_sql}
+              targetLabel={t('query.tabs.sql', 'SQL')}
+              stale={false}
+              targetClosed={false}
+              onCancel={() => setRepairPreviewOpen(false)}
+              onApply={() => {
+                const fixedSql = aiFix.fixed_sql;
+                if (fixedSql) {
+                  agentChatBus.insertSql(fixedSql);
+                  if (onDrilldown) {
+                    onDrilldown(fixedSql, effectiveSource);
+                  }
+                }
+                setRepairPreviewOpen(false);
+              }}
+            />
           )}
         </div>
       </div>

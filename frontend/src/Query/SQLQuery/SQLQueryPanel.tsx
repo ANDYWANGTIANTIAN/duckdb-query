@@ -467,15 +467,48 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     setSQL(nextSql);
   }, [invalidateSqlDiagnostic, maxQueryRows, setSQL, systemLimitedSql]);
 
-  // 全局对话抽屉的「插入编辑器」经总线回填到本编辑器;编辑器内容同步给
-  // 抽屉的「解释/优化当前 SQL」快捷动作
+  // 全局对话抽屉的「插入编辑器」经总线回填到本编辑器;编辑器内容与选区同步给
+  // 抽屉的「解释/优化当前 SQL」与局部选区替换
   useEffect(() => {
     if (!isActive) return undefined;
     return agentChatBus.registerInserter(handleSQLChange);
   }, [handleSQLChange, isActive]);
   useEffect(() => {
+    if (!isActive) return undefined;
+    return agentChatBus.registerSelectionReplacer((replacementSql, range) => {
+      const api = editorApiRef.current;
+      if (!api?.replaceRange) return false;
+      invalidateSqlDiagnostic();
+      setSystemLimitedSql(null);
+      return api.replaceRange(
+        {
+          startLineNumber: range.start_line,
+          startColumn: range.start_column,
+          endLineNumber: range.end_line,
+          endColumn: range.end_column,
+        },
+        replacementSql,
+      );
+    });
+  }, [invalidateSqlDiagnostic, isActive]);
+  useEffect(() => {
     if (isActive) agentChatBus.setSql('sql', sql);
   }, [sql, isActive]);
+  useEffect(() => {
+    if (!isActive) return;
+    agentChatBus.setSelection(
+      'sql',
+      selectionState.hasSelection
+        ? {
+            sql: selectionState.selectedSql,
+            start_line: selectionState.startLineNumber,
+            start_column: selectionState.startColumn,
+            end_line: selectionState.endLineNumber,
+            end_column: selectionState.endColumn,
+          }
+        : null,
+    );
+  }, [selectionState, isActive]);
   useEffect(() => { onSqlChange?.(sql); }, [sql, onSqlChange]);
 
   const businessSql = systemLimitedSql?.displaySql === sql.trim()
@@ -869,6 +902,56 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
 
 
 
+  const toAgentSelection = useCallback((sel: SQLEditorSelectionState) => ({
+    sql: sel.selectedSql,
+    start_line: sel.startLineNumber,
+    start_column: sel.startColumn,
+    end_line: sel.endLineNumber,
+    end_column: sel.endColumn,
+  }), []);
+
+  const handleAddSelectionToAiChat = useCallback((sel: SQLEditorSelectionState) => {
+    if (!chatStatus.configured) {
+      openAiSettings();
+      return;
+    }
+    const agentSel = toAgentSelection(sel);
+    agentChatBus.setSelection('sql', agentSel);
+    agentChatBus.openChatWithPrompt({
+      prompt: '',
+      autoSend: false,
+      selection: agentSel,
+    });
+  }, [chatStatus.configured, openAiSettings, toAgentSelection]);
+
+  const handleAiExplainSelection = useCallback((sel: SQLEditorSelectionState) => {
+    if (!chatStatus.configured) {
+      openAiSettings();
+      return;
+    }
+    const agentSel = toAgentSelection(sel);
+    agentChatBus.setSelection('sql', agentSel);
+    agentChatBus.openChatWithPrompt({
+      prompt: `${t('query.ai.qaExplainLead', '请解释这段 SQL 在做什么（用中文，分点说明）：')}\n\`\`\`sql\n${sel.selectedSql.trim()}\n\`\`\``,
+      autoSend: true,
+      selection: agentSel,
+    });
+  }, [chatStatus.configured, openAiSettings, t, toAgentSelection]);
+
+  const handleAiRewriteSelection = useCallback((sel: SQLEditorSelectionState) => {
+    if (!chatStatus.configured) {
+      openAiSettings();
+      return;
+    }
+    const agentSel = toAgentSelection(sel);
+    agentChatBus.setSelection('sql', agentSel);
+    agentChatBus.openChatWithPrompt({
+      prompt: `${t('query.ai.qaOptimizeLead', '请帮我优化这段 SQL，并说明优化点和原因：')}\n\`\`\`sql\n${sel.selectedSql.trim()}\n\`\`\``,
+      autoSend: true,
+      selection: agentSel,
+    });
+  }, [chatStatus.configured, openAiSettings, t, toAgentSelection]);
+
   return (
     <div className={cn('flex flex-col h-full', className)}>
       {/* 未识别前缀警告 */}
@@ -941,6 +1024,10 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
           onExecute={handleEditorExecute}
           onSelectionChange={setSelectionState}
           onFormat={handleFormat}
+          aiEnabled={!isQuack && chatStatus.enabled}
+          onAddSelectionToAiChat={handleAddSelectionToAiChat}
+          onAiExplainSelection={handleAiExplainSelection}
+          onAiRewriteSelection={handleAiRewriteSelection}
           placeholder={t('query.sql.placeholder')}
           minHeight={editorMinHeight}
           maxHeight={editorMaxHeight}

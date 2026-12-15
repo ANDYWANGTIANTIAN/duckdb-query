@@ -48,7 +48,9 @@
 | `setOperationsApi.ts` | §9 | 集合运算 generate / preview / validate / execute 等 |
 | `queryExportApi.ts` | §9.1 | 查询结果服务端导出 |
 | `joinQueryApi.ts` | §9.2 | 结构化多表 JOIN：`performJoinQuery` |
-| `aiApi.ts` | §9.3 | AI 设置 / 供应商测试 / 报错医生 / 解释 / 问数 / 对话 / 图表推荐 |
+| `aiApi.ts` | §9.3 | AI 设置（含 `engine` / `pi_plugin_source_url`）/ 供应商测试 |
+| `agentApi.ts` | §9.3 | 统一 Agent 流式/非流式执行、`ui-response` 审批回传、Pi 会话树管理 |
+| `aiPluginApi.ts` | §9.3 | Pi 插件状态 / 在线下载 / 离线 `.zip` 导入 / 进度 / 探针校验 / 卸载 / CPA Skills 列表 |
 | `extensionsApi.ts` | §8.1 | DuckDB 可选扩展目录、安装与安装进度 |
 
 ### MySQL 候选执行约定（2026-09-08）
@@ -294,14 +296,35 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 
 | 方法 | 路径 | 请求 | 成功体 | 前端入口 |
 |------|------|------|--------|----------|
-| GET | `/api/settings/ai` | — | `AiSettings`（`providers[].api_key` 掩码为 `****`） | `getAiSettings` |
-| PUT | `/api/settings/ai` | `AiSettings` | `{ saved: true }` | `saveAiSettings` |
+| GET | `/api/settings/ai` | — | `AiSettings`（`providers[].api_key` 掩码为 `****`；含 `engine`、`pi_plugin_source_url`） | `getAiSettings` |
+| PUT | `/api/settings/ai` | `AiSettings`（含 `engine?: "builtin" \| "pi"`、`pi_plugin_source_url?: string \| null`） | `{ saved: true }`（自动触发 `pi_config_sync` 更新隔离 `models.json`） | `saveAiSettings` |
 | POST | `/api/ai/providers/{id}/test` | — | `{ ok, sample? }` | `testProvider` |
-| POST | `/api/ai/agent/stream` | `AgentRequest`(见下) | **SSE 流**(`text/event-stream`,响应头含 `X-Accel-Buffering: no`):事件见下表;主要供 `data_qa` 展示步骤/取消。未配置/关闭在建流前返回 400 `ai_not_configured`/`ai_disabled`;**未知 `mode` 或输入不合 Profile 契约**返回 400 `VALIDATION_ERROR`(未知 mode 是判别键取值错误,属非法输入,**不是** `ai_not_configured`) | `streamAgent` |
-| POST | `/api/ai/agent/run` | `AgentRequest` | **非流式 JSON**:`{ result, termination_reason, message, run_id, session_id }`——与 stream 复用同一个 run_agent(同 Engine+Profile)。`result` 为该 mode 的 output_model 或 `null`(校验失败/回退)。供 `generate_sql`/`repair_sql`/`explain_sql`/`suggest_chart` 与 MCP。成功与各类终止均返回同结构。未配置/关闭/输入非法同上 400 | `runAgent<T>` |
-| GET | `/api/ai/agent-runs` | `limit?`(≤100) | **列表** `items[]`: `run_id`,`mode`,`provider`,`model`,`steps`,`llm_calls`,`tool_calls`,`sql_calls`,`sql_rejected`,`json_errors`,`termination_reason`,`elapsed_ms`,`created_at`(应用时区 ISO) | （调试/观测,暂无 FE 入口） |
+| POST | `/api/ai/agent/stream` | `AgentRequest`(见下) | **SSE 流**(`text/event-stream`,响应头含 `X-Accel-Buffering: no`):事件见下表;主要供 `data_qa` 展示步骤/真流式增量/取消。`engine="pi"` 且插件已安装时走 PiBridge RPC，否则自动回落内置引擎。未配置/关闭在建流前返回 400 `ai_not_configured`/`ai_disabled`;**未知 `mode` 或输入不合 Profile 契约**返回 400 `VALIDATION_ERROR` | `streamAgent` |
+| POST | `/api/ai/agent/run` | `AgentRequest` | **非流式 JSON**:`{ result, termination_reason, message, run_id, session_id }`——与 stream 复用同一引擎分发。`result` 为该 mode 的 output_model 或 `null`(校验失败/回退)。供 `generate_sql`/`repair_sql`/`explain_sql`/`suggest_chart` 与 MCP。成功与各类终止均返回同结构。未配置/关闭/输入非法同上 400 | `runAgent<T>` |
+| POST | `/api/ai/agent/ui-response` | `{ run_id, request_id, confirmed?, value?, cancelled? }` | `{ accepted: true }`（将 Extension UI 交互结果回写对应 Pi RPC 子进程，并在 `confirmed=true` 时签发一次性写库审批令牌） | `sendAgentUiResponse` |
+| GET | `/api/ai/sessions` | — | **列表** `items[]`: `{ session_id, title, created_at, updated_at, message_count, parent_session_id? }`（基于 Pi JSONL 会话树，仅存对话与 SQL Provenance，不存全量表行） | `listAiSessions` |
+| GET | `/api/ai/sessions/{session_id}` | — | `{ session_id, title, created_at, updated_at, entries[] }`（每条 entry 含 `id`, `parent_id`, `role`, `content`, `timestamp`, `sql?`, `evidence?`） | `getAiSession` |
+| POST | `/api/ai/sessions/{session_id}/fork` | `{ entry_id?: string, title?: string }` | `{ session_id, parent_session_id, forked_from_entry_id?, title, created_at }` | `forkAiSession` |
+| DELETE | `/api/ai/sessions/{session_id}` | — | `{ deleted: true, session_id }` | `deleteAiSession` |
+| GET | `/api/ai/skills` | — | **列表** `items[]`: `{ id, name, description, source: "builtin" \| "custom", path }`（`routers/ai_plugin.py`） | `listAiSkills` |
+| GET | `/api/ai/plugins/pi` | — | `{ installed, version, expected_version, binary_path, sha256_ok, running, engine_active, last_verified_at, error }`（`routers/ai_plugin.py`） | `getPiPluginStatus` |
+| POST | `/api/ai/plugins/pi/install` | `{ source_url?: string, expected_sha256?: string }` | `{ task_id, status: "downloading" }`（校验 `http://` / `https://`） | `installPiPlugin` |
+| POST | `/api/ai/plugins/pi/import` | `multipart/form-data`: `file`（`.zip`）+ 可选 `expected_sha256` | `{ installed, version, sha256_ok, binary_path }`（防 Zip Slip 路径穿越 + SHA-256 校验） | `importPiPluginArchive` |
+| GET | `/api/ai/plugins/pi/install-progress` | — | `{ status: "idle" \| "downloading" \| "verifying" \| "ready" \| "error", progress_pct, bytes_done, bytes_total, message }` | `getPiInstallProgress` |
+| POST | `/api/ai/plugins/pi/verify` | — | `{ binary_ok, version, model_tool_call_ok, latency_ms, diagnostic }` | `verifyPiPlugin` |
+| DELETE | `/api/ai/plugins/pi` | query: `keep_sessions?: boolean`（默认 `true`） | `{ uninstalled: true, keep_sessions }`（先优雅停机 PiBridge 再清 `bin/` 与 `manifest.json`） | `uninstallPiPlugin` |
+| GET | `/api/ai/agent-runs` | `limit?`(≤100) | **列表** `items[]`: `run_id`,`mode`,`engine`,`provider`,`model`,`steps`,`llm_calls`,`tool_calls`,`sql_calls`,`sql_rejected`,`json_errors`,`termination_reason`,`elapsed_ms`,`created_at`(应用时区 ISO) | （调试/观测,暂无 FE 入口） |
 
-**AgentRequest**：`{ mode, session_id?, input, context }`,`context = { tables[], attach_databases[], current_sql?, locale }`。`mode` 与 `input`/`result`(output_model)/失败策略：
+**AgentRequest**：`{ mode, session_id?, input, context }`。
+`context` 字段（向后兼容旧字段）：
+- 基础：`tables[]`, `attach_databases[]`, `current_sql?`, `locale`, `scope?`, `chart_goal?`, `chart_summary?`
+- Pi 工作台扩展：
+  - `selection?: { sql: string, start_line: number, start_column: number, end_line: number, end_column: number }`
+  - `last_execution?: { sql: string, status: "success" | "error", row_count?: number, columns?: { name: string, type: string }[], sample_rows?: Record<string, unknown>[], error_message?: string }`
+  - `engine_override?: "builtin" | "pi"`
+  - `skill?: string`（如 `"trial-balance-reconcile"`）
+
+`mode` 与 `input`/`result`(output_model)/失败策略：
 
 | mode | input | result（output_model） | 失败策略 | 入口 |
 |---|---|---|---|---|
@@ -321,18 +344,34 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 
 | event | data |
 |---|---|
-| `run_started` | `{run_id, session_id\|null, limits:{steps, sql_calls, seconds, llm_calls}}` |
-| `tool_started` | `{run_id, tool_call_id, tool, args_summary}`（`data_qa` 的 `tool` 取值:`search_tables` / `describe_tables` / `inspect_table` / `run_query`;前端按名字展示即可,新增工具不需要前端改动） |
+| `run_started` | `{run_id, session_id\|null, engine?: "builtin"\|"pi", limits:{steps, sql_calls, seconds, llm_calls}}` |
+| `text_delta` | `{run_id, delta}`（Pi 引擎真流式正文增量） |
+| `thinking_delta` | `{run_id, delta}`（Pi 引擎可选折叠思考过程增量） |
+| `tool_started` | `{run_id, tool_call_id, tool, args_summary}`（`tool` 取值含 `search_tables` / `describe_tables` / `inspect_table` / `profile_table` / `validate_sql` / `run_query` / `propose_sql_edit` / `propose_chart` / `propose_save_table`） |
+| `tool_update` | `{run_id, tool_call_id, tool, summary}`（长查询/工具执行进度更新） |
 | `tool_completed` | `{run_id, tool_call_id, tool, ok, ui_summary, truncated, elapsed_ms}` |
+| `sql_edit_proposal` | `{run_id, proposal_id, target: "selection" \| "full" \| "new_tab", sql, summary, validated: boolean}` |
+| `chart_proposal` | `{run_id, spec: ChartSpec, query_id}` |
+| `ui_request` | `{run_id, request_id, method: "confirm" \| "select" \| "input", title, message, options?, payload?}`（Extension UI 阻塞审批请求，前端经 `POST /api/ai/agent/ui-response` 回传） |
 | `answer` | `{run_id, result\|null, termination_reason: completed\|output_invalid\|sql_validation_failed}`（`result` 为该 mode 的 output_model 或 `null`;`data_qa` 的 `result.sql` 仅供插入编辑器） |
 | `error` | `{run_id, termination_reason: protocol_violation\|ungrounded_final\|budget_llm\|budget_time\|cancelled\|provider_error\|output_invalid\|internal_error, message}` |
 | `done` | `{run_id, session_id\|null, usage:{steps, llm_calls, tool_calls, sql_calls, elapsed_ms}}` |
 
-取消:客户端断开连接即取消(服务端中断在跑查询);执行中的探查查询也可经 `POST /api/query/cancel/{run_id}` 中断。
+**内部工具回调端点（`routers/ai_internal_tools.py`，仅供本机 Pi Extension 调用，无前端入口）**：
+- 强制仅允许 `127.0.0.1` / `::1` 来源且携带启动期随机高熵请求头 `X-Internal-Token`（否则返回 `403`），并绑定有效 `run_id` 上下文：
+  - `POST /api/ai/internal/tools/search-tables`
+  - `POST /api/ai/internal/tools/describe-tables`
+  - `POST /api/ai/internal/tools/inspect-table`
+  - `POST /api/ai/internal/tools/profile-table`
+  - `POST /api/ai/internal/tools/validate-sql`
+  - `POST /api/ai/internal/tools/run-query`
+  - `POST /api/ai/internal/tools/save-table`（须校验前端 `ui-response` `confirmed=true` 签发的一次性审批令牌 `approval_token`）
+
+取消:客户端断开连接即取消(服务端中断在跑查询，Pi 引擎同时发送 RPC `abort` 并调用 `interrupt_run`);执行中的探查查询也可经 `POST /api/query/cancel/{run_id}` 中断。
 
 - `attach_databases`：`[{ alias, connection_id }]`；后端据此先 ATTACH 远端库,再取**联邦表**结构(注入 schema 用)。
 - 未配置 / 关闭时返回错误码 `ai_not_configured` / `ai_disabled`,前端据此引导去「AI 模型」设置。
-- `AiSettings`：`{ enabled, default_provider, providers[], features, timeout_seconds, num_retries }`;`features` 键为 Profile 的 `model_feature`(`data_qa`/`generate_sql`/`repair_sql`/`explain_sql`/`suggest_chart`),解析顺序 per-profile 覆盖 → `default_provider` 兜底 → 首个启用供应商。旧功能键(chat/nl_to_sql/error_doctor/explain)升级时一次性迁移到对应 Profile 键。provider 类型 `openai | anthropic | anthropic_compatible | ollama | openai_compatible`(后两者需填 `base_url`;`anthropic_compatible` 走 `/v1/messages` 协议的第三方网关)。详见 `docs/CONFIGURATION.md` → AI / LLM。
+- `AiSettings`：`{ enabled, default_provider, providers[], features, timeout_seconds, num_retries, engine, pi_plugin_source_url }`;`engine` 默认 `"builtin"`（未安装 Pi 插件时运行期自动回落 `"builtin"`）；`features` 键为 Profile 的 `model_feature`(`data_qa`/`generate_sql`/`repair_sql`/`explain_sql`/`suggest_chart`),解析顺序 per-profile 覆盖 → `default_provider` 兜底 → 首个启用供应商。旧功能键(chat/nl_to_sql/error_doctor/explain)升级时一次性迁移到对应 Profile 键。provider 类型 `openai | anthropic | anthropic_compatible | ollama | openai_compatible`(后两者需填 `base_url`;`anthropic_compatible` 走 `/v1/messages` 协议的第三方网关)。详见 `docs/CONFIGURATION.md` → AI / LLM。
 
 ## 10. 已移除的历史端点（勿再使用）
 

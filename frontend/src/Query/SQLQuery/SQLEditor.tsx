@@ -6,14 +6,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  BookOpen,
   CheckSquare,
   ClipboardPaste,
   Copy,
+  MessageSquarePlus,
   Play,
   PlayCircle,
   ReplaceAll,
   Scissors,
   Search,
+  Sparkles,
   Terminal,
   Wand2,
 } from 'lucide-react';
@@ -78,6 +81,16 @@ const EMPTY_SELECTION_STATE: SQLEditorSelectionState = {
 export interface SQLEditorApi {
   /** Replace the selection (or insert at the caret) and focus the editor. */
   insertText: (text: string) => void;
+  /** Replace a specific 1-based line/column range and focus the editor. */
+  replaceRange: (
+    range: {
+      startLineNumber: number;
+      startColumn: number;
+      endLineNumber: number;
+      endColumn: number;
+    },
+    text: string
+  ) => boolean;
   focus: () => void;
   getSelectionRequest: () => SQLExecuteRequest | null;
 }
@@ -93,6 +106,14 @@ export interface SQLEditorProps {
   onSelectionChange?: (selection: SQLEditorSelectionState) => void;
   /** 格式化回调（Shift+Alt+F 无选区时优先协同外部状态格式化） */
   onFormat?: () => void;
+  /** 是否显示 AI 快捷菜单与划选悬浮操作 */
+  aiEnabled?: boolean;
+  /** 添加选中 SQL 到右侧 AI 对话 (Cmd/Ctrl + Shift + L) */
+  onAddSelectionToAiChat?: (selection: SQLEditorSelectionState) => void;
+  /** AI 解释选中 SQL */
+  onAiExplainSelection?: (selection: SQLEditorSelectionState) => void;
+  /** AI 改写 / 优化选中 SQL */
+  onAiRewriteSelection?: (selection: SQLEditorSelectionState) => void;
   /** 是否只读 */
   readOnly?: boolean;
   /** 占位符文本 */
@@ -216,6 +237,10 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   onExecute,
   onSelectionChange,
   onFormat,
+  aiEnabled = false,
+  onAddSelectionToAiChat,
+  onAiExplainSelection,
+  onAiRewriteSelection,
   readOnly = false,
   placeholder = '',
   className,
@@ -247,6 +272,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   const runExecuteRef = useRef<() => void>(() => {});
   const runFormatRef = useRef<() => void>(() => {});
   const getSelectionRequestRef = useRef<() => SQLExecuteRequest | null>(() => null);
+  const getSelectionStateRef = useRef<() => SQLEditorSelectionState>(() => EMPTY_SELECTION_STATE);
   const menuActionTriggeredRef = useRef(false);
   const [contextMenuState, setContextMenuState] = useState({
     hasSelection: false,
@@ -254,6 +280,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   });
   const [floatingRun, setFloatingRun] = useState<{
     request: SQLExecuteRequest;
+    selection: SQLEditorSelectionState;
     top: number;
     left: number;
   } | null>(null);
@@ -272,6 +299,26 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
   useEffect(() => {
     onFormatRef.current = onFormat;
   }, [onFormat]);
+
+  const aiEnabledRef = useRef(aiEnabled);
+  useEffect(() => {
+    aiEnabledRef.current = aiEnabled;
+  }, [aiEnabled]);
+
+  const onAddSelectionToAiChatRef = useRef(onAddSelectionToAiChat);
+  useEffect(() => {
+    onAddSelectionToAiChatRef.current = onAddSelectionToAiChat;
+  }, [onAddSelectionToAiChat]);
+
+  const onAiExplainSelectionRef = useRef(onAiExplainSelection);
+  useEffect(() => {
+    onAiExplainSelectionRef.current = onAiExplainSelection;
+  }, [onAiExplainSelection]);
+
+  const onAiRewriteSelectionRef = useRef(onAiRewriteSelection);
+  useEffect(() => {
+    onAiRewriteSelectionRef.current = onAiRewriteSelection;
+  }, [onAiRewriteSelection]);
 
   const onChangeRef = useRef(onChange);
   useEffect(() => {
@@ -373,20 +420,27 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
       });
     getSelectionRequestRef.current = getSelectionRequest;
 
+    const getCurrentSelectionState = (): SQLEditorSelectionState => {
+      const selection = editor.getSelection?.();
+      const request = getSelectionRequest();
+      if (request && selection) {
+        return {
+          hasSelection: true,
+          selectedSql: request.sql,
+          startLineNumber: request.startLineNumber,
+          startColumn: request.startColumn,
+          endLineNumber: selection.endLineNumber,
+          endColumn: selection.endColumn,
+        };
+      }
+      return EMPTY_SELECTION_STATE;
+    };
+    getSelectionStateRef.current = getCurrentSelectionState;
+
     const syncSelectionState = () => {
       const selection = editor.getSelection?.();
       const request = getSelectionRequest();
-      const nextState: SQLEditorSelectionState =
-        request && selection
-          ? {
-              hasSelection: true,
-              selectedSql: request.sql,
-              startLineNumber: request.startLineNumber,
-              startColumn: request.startColumn,
-              endLineNumber: selection.endLineNumber,
-              endColumn: selection.endColumn,
-            }
-          : EMPTY_SELECTION_STATE;
+      const nextState = getCurrentSelectionState();
 
       const key = `${nextState.hasSelection}|${nextState.startLineNumber}|${nextState.startColumn}|${nextState.endLineNumber}|${nextState.endColumn}|${nextState.selectedSql}`;
       if (key !== lastSelectionKeyRef.current) {
@@ -401,9 +455,9 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
         });
         if (visiblePos && host.clientHeight > 0 && visiblePos.top >= -4 && visiblePos.top <= host.clientHeight - 24) {
           const top = visiblePos.top < 32 ? visiblePos.top + 24 : visiblePos.top - 28;
-          const maxLeft = Math.max(48, host.clientWidth - 110);
+          const maxLeft = Math.max(48, host.clientWidth - 180);
           const left = Math.max(48, Math.min(visiblePos.left, maxLeft));
-          setFloatingRun({ request, top, left });
+          setFloatingRun({ request, selection: nextState, top, left });
         } else {
           setFloatingRun(null);
         }
@@ -437,6 +491,19 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyMod.WinCtrl | monaco.KeyCode.Enter, runExecute);
     editor.addCommand(monaco.KeyCode.F8, runExecute);
+
+    if (monaco.KeyMod?.CtrlCmd && monaco.KeyMod?.Shift && monaco.KeyCode?.KeyL) {
+      editor.addCommand(
+        monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyL,
+        () => {
+          if (!aiEnabledRef.current || !onAddSelectionToAiChatRef.current) return;
+          const sel = getCurrentSelectionState();
+          if (sel.hasSelection) {
+            onAddSelectionToAiChatRef.current(sel);
+          }
+        }
+      );
+    }
 
     const actionDisposables: Array<Monaco.IDisposable | undefined> = [
       editor.addAction?.({
@@ -541,6 +608,37 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
             },
           ]);
           activeEditor.focus();
+        },
+        replaceRange: (range, text) => {
+          const activeEditor = editorRef.current;
+          const activeModel = modelRef.current;
+          if (!activeEditor || !activeModel || readOnlyRef.current) return false;
+          const lineCount = activeModel.getLineCount();
+          const clampedStartLine = Math.max(1, Math.min(range.startLineNumber, lineCount));
+          const clampedEndLine = Math.max(clampedStartLine, Math.min(range.endLineNumber, lineCount));
+          const clampedStartCol = Math.max(
+            1,
+            Math.min(range.startColumn, activeModel.getLineMaxColumn(clampedStartLine))
+          );
+          const clampedEndCol = Math.max(
+            1,
+            Math.min(range.endColumn, activeModel.getLineMaxColumn(clampedEndLine))
+          );
+          const monacoRange = new monaco.Range(
+            clampedStartLine,
+            clampedStartCol,
+            clampedEndLine,
+            clampedEndCol
+          );
+          activeEditor.executeEdits('ai-selection-replace', [
+            {
+              range: monacoRange,
+              text,
+              forceMoveMarkers: true,
+            },
+          ]);
+          activeEditor.focus();
+          return true;
         },
         focus: () => editorRef.current?.focus(),
         getSelectionRequest,
@@ -665,7 +763,7 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
 
   const floatingRunButton = floatingRun && !readOnly && onExecute ? (
     <div
-      className="pointer-events-auto absolute z-20"
+      className="pointer-events-auto absolute z-20 flex items-center gap-1"
       // 动态位置例外：根据当前选区起点实时定位悬浮运行按钮
       style={{ top: `${floatingRun.top}px`, left: `${floatingRun.left}px` }}
     >
@@ -680,6 +778,19 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
         <Play className="h-3 w-3" />
         <span>{t('query.sql.runSelection', '部分运行')}</span>
       </Button>
+      {aiEnabled && onAddSelectionToAiChat && (
+        <Button
+          type="button"
+          variant="subtle"
+          size="sm"
+          className="h-6 gap-1 px-2 text-xs shadow-sm"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => onAddSelectionToAiChatRef.current?.(floatingRun.selection)}
+        >
+          <Sparkles className="h-3 w-3" />
+          <span>{t('query.ai.addToChatShort', 'AI')}</span>
+        </Button>
+      )}
     </div>
   ) : null;
 
@@ -730,11 +841,13 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
     </div>
   );
 
+  const addToAiShortcutLabel = isMacPlatform ? '⌘⇧L' : 'Ctrl+Shift+L';
+
   return (
     <ContextMenu onOpenChange={handleContextMenuOpenChange}>
       <ContextMenuTrigger asChild>{editorSurface}</ContextMenuTrigger>
       <ContextMenuContent
-        className="w-60"
+        className="w-64"
         onCloseAutoFocus={(event) => {
           if (menuActionTriggeredRef.current) {
             event.preventDefault();
@@ -786,6 +899,55 @@ export const SQLEditor: React.FC<SQLEditorProps> = ({
               <PlayCircle className="mr-2 h-4 w-4" />
               <span>{t('query.sql.runAll', '运行全部语句')}</span>
             </ContextMenuItem>
+            <ContextMenuSeparator />
+          </>
+        )}
+
+        {aiEnabled && contextMenuState.hasSelection && (
+          <>
+            {onAddSelectionToAiChat && (
+              <ContextMenuItem
+                onSelect={() => {
+                  markMenuAction();
+                  const sel = getSelectionStateRef.current();
+                  if (sel.hasSelection) {
+                    onAddSelectionToAiChatRef.current?.(sel);
+                  }
+                }}
+              >
+                <MessageSquarePlus className="mr-2 h-4 w-4 text-primary" />
+                <span>{t('query.ai.editorAddToChat', '添加到 AI 对话')}</span>
+                <ContextMenuShortcut>{addToAiShortcutLabel}</ContextMenuShortcut>
+              </ContextMenuItem>
+            )}
+            {onAiExplainSelection && (
+              <ContextMenuItem
+                onSelect={() => {
+                  markMenuAction();
+                  const sel = getSelectionStateRef.current();
+                  if (sel.hasSelection) {
+                    onAiExplainSelectionRef.current?.(sel);
+                  }
+                }}
+              >
+                <BookOpen className="mr-2 h-4 w-4" />
+                <span>{t('query.ai.editorExplainSelection', 'AI 解释选中 SQL')}</span>
+              </ContextMenuItem>
+            )}
+            {onAiRewriteSelection && (
+              <ContextMenuItem
+                onSelect={() => {
+                  markMenuAction();
+                  const sel = getSelectionStateRef.current();
+                  if (sel.hasSelection) {
+                    onAiRewriteSelectionRef.current?.(sel);
+                  }
+                }}
+              >
+                <Sparkles className="mr-2 h-4 w-4" />
+                <span>{t('query.ai.editorRewriteSelection', 'AI 改写 / 优化选中 SQL')}</span>
+              </ContextMenuItem>
+            )}
             <ContextMenuSeparator />
           </>
         )}

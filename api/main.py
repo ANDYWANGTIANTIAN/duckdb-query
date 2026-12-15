@@ -39,6 +39,8 @@ from routers import (
 )
 from routers import config_api
 from routers import ai as ai_router
+from routers import ai_internal_tools
+from routers import ai_plugin
 from core.database.database_manager import db_manager
 from models.query_models import DatabaseConnection, DataSourceType
 from core.data.file_datasource_manager import reload_all_file_datasources_to_duckdb
@@ -115,6 +117,14 @@ async def app_lifespan(app: FastAPI):
             logger.error(f"Failed to stop file cleanup scheduler: {str(e)}")
 
         try:
+            from core.services import pi_bridge  # pylint: disable=import-outside-toplevel
+
+            await pi_bridge.shutdown_async()
+            logger.info("Pi RPC bridge shut down")
+        except Exception as e:  # pylint: disable=broad-except
+            logger.error(f"Failed to shut down Pi RPC bridge: {str(e)}")
+
+        try:
             from core.database.duckdb_pool import shutdown_all_duckdb_connections
 
             stop_cancellation_watchdog()
@@ -175,6 +185,8 @@ app.include_router(database_tables.router)
 app.include_router(sql_favorites.router)
 app.include_router(config_api.router)
 app.include_router(ai_router.router)
+app.include_router(ai_internal_tools.router)
+app.include_router(ai_plugin.router)
 app.include_router(settings.router)
 app.include_router(query_cancel.router)
 app.include_router(duckdb_extensions.router)

@@ -22,6 +22,8 @@ export interface AiFeatureCfg {
   model?: string | null;
 }
 
+export type AiEngineType = 'builtin' | 'pi';
+
 export interface AiSettings {
   enabled: boolean;
   default_provider?: string | null;
@@ -29,6 +31,8 @@ export interface AiSettings {
   features: Record<string, AiFeatureCfg>;
   timeout_seconds?: number;
   num_retries?: number;
+  engine?: AiEngineType;
+  pi_plugin_source_url?: string | null;
 }
 
 export async function getAiSettings(): Promise<AiSettings> {

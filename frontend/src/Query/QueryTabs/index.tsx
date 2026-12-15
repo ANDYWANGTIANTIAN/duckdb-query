@@ -29,7 +29,13 @@ import { useDatabaseConnections } from "@/hooks/useDatabaseConnections";
 import { detectFederatedPreviewSource } from "./detectFederatedPreviewSource";
 import { SQLChangePreviewDialog } from "../SQLQuery/ai/SQLChangePreviewDialog";
 import { AiChatDrawer } from "../SQLQuery/ai/AiChatDrawer";
-import { agentChatBus, useAgentChatBus, type WorkbenchTabId } from "../SQLQuery/ai/agentChatBus";
+import {
+  agentChatBus,
+  useAgentChatBus,
+  type AgentSelectionContext,
+  type SelectionRangePayload,
+  type WorkbenchTabId,
+} from "../SQLQuery/ai/agentChatBus";
 import { useAiStatus } from "@/hooks/useAiStatus";
 import { useFederatedQueryDetection } from "@/hooks/useFederatedQueryDetection";
 import { getTableName } from "@/utils/tableUtils";
@@ -250,16 +256,90 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
     debounceMs: 300,
     enabled: chatStatus.configured && activeTabObj?.source?.type !== 'quack',
   });
-  const [agentPreview, setAgentPreview] = React.useState<{ targetId: string | null; beforeSql: string; afterSql: string; stale: boolean } | null>(null);
-  const [pendingAgentSql, setPendingAgentSql] = React.useState<{ targetId: string; sql: string } | null>(null);
-  const handleAgentInsertSql = React.useCallback((sql: string) => {
-    const target = activeTabObj?.kind === 'sql' ? activeTabObj
-      : tabs.find((tab) => tab.id === lastSqlTabIdRef.current && tab.kind === 'sql') ?? tabs.find((tab) => tab.kind === 'sql');
-    setAgentPreview({ targetId: target?.id ?? null, beforeSql: target ? sqlDraftsRef.current[target.id] ?? '' : '', afterSql: sql, stale: false });
-  }, [activeTabObj, tabs]);
+  const [agentPreview, setAgentPreview] = React.useState<{
+    targetId: string | null;
+    target: 'full' | 'selection';
+    selectionRange?: SelectionRangePayload | null;
+    summary?: string;
+    beforeSql: string;
+    afterSql: string;
+    stale: boolean;
+  } | null>(null);
+  const [pendingAgentSql, setPendingAgentSql] = React.useState<{
+    targetId: string;
+    sql: string;
+    selectionRange?: SelectionRangePayload | null;
+  } | null>(null);
+
+  const handleOpenSqlInNewTab = React.useCallback((sql: string) => {
+    const newId = openTab('sql');
+    setPreviewTargetId(newId);
+    setLoadedSqlPreview(sql);
+    setPreviewSeq((s) => s + 1);
+  }, [openTab]);
+
+  const handleAgentInsertSql = React.useCallback(
+    (
+      sql: string,
+      options?: {
+        target?: 'full' | 'selection' | 'new_tab';
+        selection?: AgentSelectionContext | null;
+        summary?: string;
+      },
+    ) => {
+      if (options?.target === 'new_tab') {
+        handleOpenSqlInNewTab(sql);
+        return;
+      }
+      const target =
+        activeTabObj?.kind === 'sql'
+          ? activeTabObj
+          : tabs.find((tab) => tab.id === lastSqlTabIdRef.current && tab.kind === 'sql') ??
+            tabs.find((tab) => tab.kind === 'sql');
+      const activeSelection = options?.selection ?? chatBus.selectionByTab.sql ?? null;
+      if (options?.target === 'selection' && activeSelection?.sql) {
+        setAgentPreview({
+          targetId: target?.id ?? null,
+          target: 'selection',
+          selectionRange: {
+            start_line: activeSelection.start_line,
+            start_column: activeSelection.start_column,
+            end_line: activeSelection.end_line,
+            end_column: activeSelection.end_column,
+          },
+          summary: options.summary,
+          beforeSql: activeSelection.sql,
+          afterSql: sql,
+          stale: false,
+        });
+        return;
+      }
+      setAgentPreview({
+        targetId: target?.id ?? null,
+        target: 'full',
+        summary: options?.summary,
+        beforeSql: target ? sqlDraftsRef.current[target.id] ?? '' : '',
+        afterSql: sql,
+        stale: false,
+      });
+    },
+    [activeTabObj, tabs, chatBus.selectionByTab.sql, handleOpenSqlInNewTab],
+  );
+
   const applyAgentPreview = () => {
     if (!agentPreview) return;
     if (agentPreview.targetId && !tabs.some((tab) => tab.id === agentPreview.targetId)) return;
+    if (agentPreview.target === 'selection' && agentPreview.selectionRange) {
+      const targetId = agentPreview.targetId ?? openTab('sql');
+      if (agentPreview.targetId) activate(targetId);
+      setPendingAgentSql({
+        targetId,
+        sql: agentPreview.afterSql,
+        selectionRange: agentPreview.selectionRange,
+      });
+      setAgentPreview(null);
+      return;
+    }
     const currentSql = agentPreview.targetId ? sqlDraftsRef.current[agentPreview.targetId] ?? '' : '';
     if (currentSql !== agentPreview.beforeSql) {
       setAgentPreview({ ...agentPreview, beforeSql: currentSql, stale: true });
@@ -270,11 +350,22 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
     setPendingAgentSql({ targetId, sql: agentPreview.afterSql });
     setAgentPreview(null);
   };
+
   React.useEffect(() => {
     if (!pendingAgentSql || activeTabObj?.id !== pendingAgentSql.targetId || !isWorkspaceActive) return;
     // Keep the existing inserter, including system LIMIT provenance, after the target registers.
     const timer = window.setTimeout(() => {
-      agentChatBus.insertSql(pendingAgentSql.sql);
+      if (pendingAgentSql.selectionRange) {
+        const replaced = agentChatBus.applySelectionReplace(
+          pendingAgentSql.sql,
+          pendingAgentSql.selectionRange,
+        );
+        if (!replaced) {
+          agentChatBus.insertSql(pendingAgentSql.sql);
+        }
+      } else {
+        agentChatBus.insertSql(pendingAgentSql.sql);
+      }
       setPendingAgentSql(null);
     }, 0);
     return () => window.clearTimeout(timer);
@@ -283,6 +374,21 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   // Hooks
   const { addToHistory } = useGlobalHistory();
   const { connections } = useDatabaseConnections();
+
+  const handleRunSqlInResultPanel = React.useCallback(
+    async (sql: string) => {
+      const trimmed = sql.trim();
+      if (!trimmed) return;
+      const source = detectFederatedPreviewSource(trimmed, connections);
+      await onExecute(trimmed, source, { baseSql: trimmed });
+    },
+    [connections, onExecute],
+  );
+
+  React.useEffect(
+    () => agentChatBus.registerResultRunner(handleRunSqlInResultPanel),
+    [handleRunSqlInResultPanel],
+  );
 
   // SQL 预览状态：只回填给目标 SQL 标签
   const [loadedSqlPreview, setLoadedSqlPreview] = React.useState<string | undefined>(undefined);
@@ -581,6 +687,9 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
       {agentPreview && <SQLChangePreviewDialog
         beforeSql={agentPreview.beforeSql}
         afterSql={agentPreview.afterSql}
+        target={agentPreview.target}
+        selectionRange={agentPreview.selectionRange}
+        summary={agentPreview.summary}
         targetLabel={agentPreview.targetId ? `SQL ${tabs.find((tab) => tab.id === agentPreview.targetId)?.seq ?? ''}` : t('command.newSqlTab', '新建 SQL 标签')}
         stale={agentPreview.stale}
         targetClosed={!!agentPreview.targetId && !tabs.some((tab) => tab.id === agentPreview.targetId)}
@@ -714,7 +823,12 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
           selectedTables={(selectedTables || []).map((tbl) => getTableName(tbl))}
           attachDatabases={chatAttachDatabases}
           onInsertSQL={handleAgentInsertSql}
+          onOpenInNewTab={handleOpenSqlInNewTab}
+          onRunInResultPanel={handleRunSqlInResultPanel}
+          onOpenChart={(spec, queryId) => agentChatBus.openChartInResultPanel(spec, queryId)}
           currentSql={activeSql}
+          currentSelection={chatBus.selectionByTab[activeTab as WorkbenchTabId] ?? null}
+          lastExecution={chatBus.lastExecution}
           locale={aiLocale}
         />
       )}

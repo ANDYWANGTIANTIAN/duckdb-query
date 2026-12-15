@@ -59,3 +59,15 @@ it('late mobile-sheet cleanup cannot clear the new desktop AI dock or lose the d
   expect(screen.getByLabelText('agent draft')).toHaveValue('keep this question\nand SQL');
   expect(screen.getByTestId('query-editor')).not.toContainElement(screen.getByLabelText('agent draft'));
 });
+
+it('openChatWithPrompt opens the desktop AI dock and stores pendingPrompt on the bus', async () => {
+  controls.narrow = false;
+  vi.stubGlobal('matchMedia', () => ({ get matches() { return controls.narrow; }, addEventListener() {}, removeEventListener() {} }));
+  render(<QueryClientProvider client={new QueryClient()}><QueryWorkspace /></QueryClientProvider>);
+  expect(document.querySelector('[data-panel="ai"]')).toBeNull();
+  act(() => {
+    agentChatBus.openChatWithPrompt({ prompt: '解释失败的 SQL', autoSend: true });
+  });
+  await waitFor(() => expect(document.querySelector('[data-panel="ai"]')).not.toBeNull());
+  expect(agentChatBus.getState().pendingPrompt?.prompt).toBe('解释失败的 SQL');
+});

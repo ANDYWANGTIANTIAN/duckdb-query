@@ -19,12 +19,20 @@ def default_ai_config() -> Dict[str, Any]:
         "features": {},
         "timeout_seconds": 30,
         "num_retries": 2,
+        "engine": "builtin",
+        "pi_plugin_source_url": None,
     }
 
 
 def prepare_for_storage(incoming: Dict[str, Any]) -> Dict[str, Any]:
-    """保存前：把明文 api_key 加密。"""
+    """保存前：把明文 api_key 加密，并规范化 engine 字段。"""
     cfg = copy.deepcopy(incoming)
+    engine = str(cfg.get("engine") or "builtin").strip().lower()
+    cfg["engine"] = "pi" if engine == "pi" else "builtin"
+    source_url = cfg.get("pi_plugin_source_url")
+    cfg["pi_plugin_source_url"] = (
+        str(source_url).strip() if isinstance(source_url, str) and source_url.strip() else None
+    )
     for provider in cfg.get("providers", []):
         key = provider.get("api_key")
         if key:
@@ -220,3 +228,9 @@ def save_ai_settings(incoming: Dict[str, Any], path: Optional[Path] = None) -> N
     from core.database.metadata_manager import metadata_manager
 
     metadata_manager.save_app_setting(_AI_SETTINGS_KEY, stored)
+
+    from core.services.pi_config_sync import (  # pylint: disable=import-outside-toplevel
+        sync_pi_config_best_effort,
+    )
+
+    sync_pi_config_best_effort(stored)

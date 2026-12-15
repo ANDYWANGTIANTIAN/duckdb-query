@@ -93,6 +93,14 @@ def start_parent_watchdog() -> None:
             except Exception:
                 alive = os.getppid() == ppid  # Unix: 父死后 getppid() 变 1
             if not alive:
+                try:
+                    from core.services import (  # pylint: disable=import-outside-toplevel
+                        pi_bridge,
+                    )
+
+                    pi_bridge.shutdown_sync()
+                except Exception:  # pylint: disable=broad-except
+                    pass
                 from core.common.server_control import request_graceful_shutdown
 
                 graceful = request_graceful_shutdown()

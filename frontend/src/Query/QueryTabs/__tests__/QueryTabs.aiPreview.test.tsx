@@ -12,7 +12,30 @@ vi.mock('../../SQLQuery', () => ({ SQLQueryPanel: ({ isActive, onSqlChange }: { 
   useEffect(() => { if (isActive) return agentChatBus.registerInserter(setDraft); }, [isActive]);
   return <input aria-label={isActive ? 'active editor' : 'inactive editor'} value={draft} onChange={(event) => setDraft(event.target.value)} />;
 } }));
-vi.mock('../../SQLQuery/ai/AiChatDrawer', () => ({ AiChatDrawer: ({ onInsertSQL }: { onInsertSQL: (sql: string) => void }) => <button onClick={() => onInsertSQL('SELECT 43')}>Preview AI</button> }));
+vi.mock('../../SQLQuery/ai/AiChatDrawer', () => ({
+  AiChatDrawer: ({
+    onInsertSQL,
+    onRunInResultPanel,
+  }: {
+    onInsertSQL: (sql: string, options?: { target?: 'full' | 'selection' | 'new_tab'; selection?: { sql: string; start_line: number; start_column: number; end_line: number; end_column: number } | null }) => void;
+    onRunInResultPanel?: (sql: string) => void;
+  }) => (
+    <div>
+      <button onClick={() => onInsertSQL('SELECT 43')}>Preview AI</button>
+      <button
+        onClick={() =>
+          onInsertSQL('SELECT 99', {
+            target: 'selection',
+            selection: { sql: 'SELECT 42', start_line: 1, start_column: 1, end_line: 1, end_column: 10 },
+          })
+        }
+      >
+        Preview Selection AI
+      </button>
+      <button onClick={() => onRunInResultPanel?.('SELECT 77')}>Run AI SQL</button>
+    </div>
+  ),
+}));
 vi.mock('../../SQLQuery/ai/SQLChangePreviewDialog', () => ({ SQLChangePreviewDialog: ({ beforeSql, afterSql, targetClosed, stale, onCancel, onApply }: { beforeSql: string; afterSql: string; targetClosed: boolean; stale: boolean; onCancel: () => void; onApply: () => void }) => <div role="dialog"><pre>{beforeSql}</pre><pre>{afterSql}</pre>{stale && <span>Updated diff</span>}<button onClick={onCancel}>Cancel preview</button><button disabled={targetClosed || beforeSql === afterSql} onClick={onApply}>Apply changes</button></div> }));
 vi.mock('../../JoinQuery', () => ({ JoinQueryPanel: () => null }));
 vi.mock('../../SetOperations', () => ({ SetOperationsPanel: () => null }));
@@ -80,5 +103,35 @@ describe('AI preview targets the concrete SQL tab', () => {
     render(<Workspace />); fireEvent.click(screen.getByRole('button', { name: '关闭 SQL 1' })); preview();
     expect(screen.queryByRole('tab', { name: /SQL/ })).not.toBeInTheDocument();
     apply(); await waitFor(() => expect(screen.getByLabelText('active editor')).toHaveValue('SELECT 43'));
+  });
+  it('supports selection target diff preview and partial range replacement', async () => {
+    const selectionReplacer = vi.fn(() => true);
+    const unregister = agentChatBus.registerSelectionReplacer(selectionReplacer);
+    try {
+      render(<Workspace />);
+      change('SELECT 42');
+      fireEvent.click(screen.getByText('Preview Selection AI'));
+      expect(screen.getByRole('dialog')).toHaveTextContent('SELECT 42');
+      expect(screen.getByRole('dialog')).toHaveTextContent('SELECT 99');
+      apply();
+      await waitFor(() =>
+        expect(selectionReplacer).toHaveBeenCalledWith('SELECT 99', {
+          start_line: 1,
+          start_column: 1,
+          end_line: 1,
+          end_column: 10,
+        }),
+      );
+    } finally {
+      unregister();
+    }
+  });
+  it('runs SQL directly in the result panel from the AI drawer', async () => {
+    execute.mockClear();
+    render(<Workspace />);
+    fireEvent.click(screen.getByText('Run AI SQL'));
+    await waitFor(() =>
+      expect(execute).toHaveBeenCalledWith('SELECT 77', undefined, { baseSql: 'SELECT 77' }),
+    );
   });
 });

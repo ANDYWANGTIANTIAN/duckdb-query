@@ -20,6 +20,14 @@ def set_server(server: object) -> None:
 
 def request_graceful_shutdown() -> bool:
     """请求正在运行的 uvicorn server 优雅退出。成功置位返回 True，无 server 注册返回 False。"""
+    try:
+        from core.services import (  # pylint: disable=import-outside-toplevel
+            pi_bridge,
+        )
+
+        pi_bridge.shutdown_sync()
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+        pass
     if _server is None:
         return False
     _server.should_exit = True  # type: ignore[attr-defined]

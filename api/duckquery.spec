@@ -20,6 +20,8 @@ a = Analysis(
         # (api/prompts removed with the old nl2sql service — 1.3.0 agent profiles
         #  carry their prompts inline in core/services/ai_profiles.py.)
         *collect_data_files('openpyxl'),
+        *(([(os.path.join(SPECPATH, 'assets', 'pi'), os.path.join('assets', 'pi'))])
+          if os.path.isdir(os.path.join(SPECPATH, 'assets', 'pi')) else []),
     ],
     # NOTE: DuckDB extensions (Mach-O dylibs) are copied post-build via shutil below
     # to avoid PyInstaller's codesign step which fails on these extension files.

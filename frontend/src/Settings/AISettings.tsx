@@ -8,15 +8,33 @@ import { SettingsSectionHeader } from "./SettingsSectionHeader";
 
 import * as React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Sparkles, Plus, Trash2, Plug, Loader2, ChevronDown } from 'lucide-react';
+import {
+  Sparkles,
+  Plus,
+  Trash2,
+  Plug,
+  Loader2,
+  ChevronDown,
+  Cpu,
+  Download,
+  Upload,
+  Globe,
+  CheckCircle2,
+  AlertCircle,
+  ShieldCheck,
+  Wrench,
+} from 'lucide-react';
 
 import {
   Card,
   CardContent,
 } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
+import { Separator } from '@/components/ui/separator';
 import { Switch } from '@/components/ui/switch';
 import {
   Select,
@@ -29,10 +47,12 @@ import { showSuccessToast, showErrorToast } from '@/utils/toastHelpers';
 import { EmptyState } from '@/components/EmptyState';
 import { cn } from '@/lib/utils';
 import { useQueryClient } from '@tanstack/react-query';
+import { usePiPluginStatus } from '@/hooks/usePiPluginStatus';
 import {
   getAiSettings,
   saveAiSettings,
   testProvider,
+  type AiEngineType,
   type AiSettings,
   type AiProvider,
   type AiProviderType,
@@ -46,6 +66,13 @@ const PROVIDER_TYPES: { value: AiProviderType; label: string }[] = [
   { value: 'anthropic_compatible', label: 'Anthropic 兼容' },
 ];
 
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function AISettings() {
   const { t } = useTranslation();
   const [settings, setSettings] = React.useState<AiSettings | null>(null);
@@ -53,7 +80,11 @@ export function AISettings() {
   const [saving, setSaving] = React.useState(false);
   const [testingId, setTestingId] = React.useState<string | null>(null);
   const [expandedId, setExpandedId] = React.useState<string | null>(null);
+  const [showMirrorConfig, setShowMirrorConfig] = React.useState(false);
+  const [expectedSha256, setExpectedSha256] = React.useState('');
+  const archiveInputRef = React.useRef<HTMLInputElement | null>(null);
   const queryClient = useQueryClient();
+  const piPlugin = usePiPluginStatus();
 
   // 读取后：把可编辑 api_key 清空（留空=不变），掩码值另存用于占位提示
   const applyLoaded = React.useCallback((fresh: AiSettings) => {
@@ -127,6 +158,103 @@ export function AISettings() {
     } finally {
       setTestingId(null);
     }
+  };
+
+  const activeEngine: AiEngineType = s.engine === 'pi' ? 'pi' : 'builtin';
+  const piStatus = piPlugin.status;
+  const piProgress = piPlugin.progress;
+  const isPiInstalled = Boolean(piStatus?.installed);
+  const piErrorMessage = piStatus?.error || (piProgress?.status === 'error' ? piProgress.message : null);
+
+  const handleInstallPi = async () => {
+    try {
+      await piPlugin.install({
+        source_url: s.pi_plugin_source_url?.trim() || undefined,
+        expected_sha256: expectedSha256.trim() || undefined,
+      });
+      showSuccessToast(t, undefined, t('settings.ai.pi.installStarted', '已开始下载 Pi 插件'));
+    } catch (e) {
+      showErrorToast(t, e as Error, t('settings.ai.pi.installFailed', '启动下载失败'));
+    }
+  };
+
+  const handleImportArchive = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    try {
+      await piPlugin.importArchive({
+        file,
+        expectedSha256: expectedSha256.trim() || undefined,
+      });
+      showSuccessToast(t, undefined, t('settings.ai.pi.importSuccess', '离线安装包导入成功'));
+    } catch (e) {
+      showErrorToast(t, e as Error, t('settings.ai.pi.importFailed', '离线安装包导入失败'));
+    }
+  };
+
+  const handleVerifyPi = async () => {
+    try {
+      await saveAiSettings(s);
+      const res = await piPlugin.verify();
+      if (res.binary_ok && res.model_tool_call_ok) {
+        showSuccessToast(
+          t,
+          undefined,
+          t('settings.ai.pi.verifySuccess', 'Pi 引擎与模型工具调用探针均通过'),
+        );
+      } else {
+        showErrorToast(t, undefined, res.diagnostic || t('settings.ai.pi.verifyFailed', '探针校验未通过'));
+      }
+    } catch (e) {
+      showErrorToast(t, e as Error, t('settings.ai.pi.verifyFailed', '探针校验未通过'));
+    }
+  };
+
+  const handleUninstallPi = async () => {
+    try {
+      await piPlugin.uninstall(true);
+      if (s.engine === 'pi') {
+        update({ engine: 'builtin' });
+      }
+      showSuccessToast(t, undefined, t('settings.ai.pi.uninstallSuccess', 'Pi 插件已卸载'));
+    } catch (e) {
+      showErrorToast(t, e as Error, t('settings.ai.pi.uninstallFailed', '卸载 Pi 插件失败'));
+    }
+  };
+
+  const renderPiStatusBadge = () => {
+    if (piPlugin.isDownloadingOrVerifying) {
+      return (
+        <Badge variant="default" className="gap-1">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          {piProgress?.status === 'verifying'
+            ? t('settings.ai.pi.statusVerifying', '校验中')
+            : t('settings.ai.pi.statusDownloading', '下载中')}
+        </Badge>
+      );
+    }
+    if (piErrorMessage) {
+      return (
+        <Badge variant="error" className="gap-1">
+          <AlertCircle className="h-3 w-3" />
+          {t('settings.ai.pi.statusError', '异常')}
+        </Badge>
+      );
+    }
+    if (isPiInstalled) {
+      return (
+        <Badge variant="success" className="gap-1">
+          <CheckCircle2 className="h-3 w-3" />
+          {t('settings.ai.pi.statusReady', '已就绪')}
+        </Badge>
+      );
+    }
+    return (
+      <Badge variant="outline">
+        {t('settings.ai.pi.statusNotInstalled', '未安装')}
+      </Badge>
+    );
   };
 
   return (
@@ -352,6 +480,377 @@ export function AISettings() {
             </div>
           );
         })}
+
+        <Separator />
+
+        {/* 高级 Agent 引擎（Pi）插件面板 */}
+        <div
+          id="settings-ai-pi-engine"
+          className="rounded-lg border border-border bg-background p-4 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted text-foreground">
+                <Cpu className="h-4 w-4" />
+              </div>
+              <div className="space-y-0.5 min-w-0">
+                <h3 className="text-sm font-semibold">
+                  {t('settings.ai.pi.title', '高级 Agent 引擎（Pi）')}
+                </h3>
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {t(
+                    'settings.ai.pi.description',
+                    '按需安装独立离线 Pi 分析引擎，支持原生 Tool Calling、Token 级真流式输出、会话分叉与 CPA 审计 Skills。',
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {renderPiStatusBadge()}
+            </div>
+          </div>
+
+          {/* 引擎选择开关 */}
+          <div className="space-y-2">
+            <Label className="text-xs font-medium text-muted-foreground">
+              {t('settings.ai.pi.engineLabel', 'Agent 运行引擎')}
+            </Label>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label={t('settings.ai.pi.engineLabel', 'Agent 运行引擎')}>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'builtin'}
+                onClick={() => update({ engine: 'builtin' })}
+                className={cn(
+                  'flex flex-col items-start gap-1 rounded-md border p-3 text-left transition-colors',
+                  activeEngine === 'builtin'
+                    ? 'border-primary bg-primary/5'
+                    : 'border-border bg-background hover:bg-muted/50',
+                )}
+              >
+                <span className="text-sm font-medium">
+                  {t('settings.ai.pi.engineBuiltin', '内置轻量引擎（默认）')}
+                </span>
+                <span className="text-xs text-muted-foreground leading-relaxed">
+                  {t(
+                    'settings.ai.pi.engineBuiltinDesc',
+                    '开箱即用，无需额外插件，适合所有内网兼容模型。',
+                  )}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="radio"
+                aria-checked={activeEngine === 'pi'}
+                disabled={!isPiInstalled}
+                onClick={() => {
+                  if (isPiInstalled) {
+                    update({ engine: 'pi' });
+                  }
+                }}
+                className={cn(
+                  'flex flex-col items-start gap-1 rounded-md border p-3 text-left transition-colors',
+                  activeEngine === 'pi'
+                    ? 'border-primary bg-primary/5'
+                    : 'border-border bg-background hover:bg-muted/50',
+                  !isPiInstalled && 'cursor-not-allowed opacity-60 hover:bg-background',
+                )}
+              >
+                <span className="text-sm font-medium">
+                  {t('settings.ai.pi.enginePi', 'Pi 高级分析引擎')}
+                </span>
+                <span className="text-xs text-muted-foreground leading-relaxed">
+                  {isPiInstalled
+                    ? t(
+                        'settings.ai.pi.enginePiDesc',
+                        '支持原生工具调用、流式思考、会话树与审计底稿技能（需安装插件）。',
+                      )
+                    : t(
+                        'settings.ai.pi.enginePiRequiresPlugin',
+                        '请先安装并就绪 Pi 插件后再切换至此引擎。',
+                      )}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {/* 插件状态摘要与下载进度 */}
+          <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
+              {piStatus?.version && (
+                <span>
+                  {t('settings.ai.pi.version', '当前版本：{{version}}', {
+                    version: piStatus.version,
+                  })}
+                </span>
+              )}
+              {piStatus?.expected_version && (
+                <span>
+                  {t('settings.ai.pi.expectedVersion', '锁定版本：{{version}}', {
+                    version: piStatus.expected_version,
+                  })}
+                </span>
+              )}
+              {isPiInstalled && (
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1',
+                    piStatus?.sha256_ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-destructive',
+                  )}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  {piStatus?.sha256_ok
+                    ? t('settings.ai.pi.sha256Verified', 'SHA-256 校验通过')
+                    : t('settings.ai.pi.sha256Mismatch', 'SHA-256 未通过校验')}
+                </span>
+              )}
+              {piStatus?.last_verified_at && (
+                <span>
+                  {t('settings.ai.pi.lastVerified', '最近校验：{{time}}', {
+                    time: piStatus.last_verified_at,
+                  })}
+                </span>
+              )}
+            </div>
+
+            {piPlugin.isDownloadingOrVerifying && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>
+                    {piProgress?.message ||
+                      (piProgress?.status === 'verifying'
+                        ? t('settings.ai.pi.statusVerifying', '校验中')
+                        : t('settings.ai.pi.statusDownloading', '下载中'))}
+                  </span>
+                  <span className="font-mono">
+                    {piProgress && piProgress.bytes_total > 0
+                      ? t('settings.ai.pi.progressBytes', '{{done}} / {{total}}', {
+                          done: formatByteSize(piProgress.bytes_done),
+                          total: formatByteSize(piProgress.bytes_total),
+                        })
+                      : `${Math.round(piProgress?.progress_pct ?? 0)}%`}
+                  </span>
+                </div>
+                <Progress value={piProgress?.progress_pct ?? 0} className="h-2" />
+              </div>
+            )}
+
+            {piErrorMessage && (
+              <div className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-xs text-destructive">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                <span className="break-all">{piErrorMessage}</span>
+              </div>
+            )}
+          </div>
+
+          {/* 三个零门槛安装/导入入口 + 探针校验 + 卸载 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="subtle"
+              size="sm"
+              disabled={piPlugin.isInstalling || piPlugin.isImporting}
+              onClick={handleInstallPi}
+            >
+              {piPlugin.isInstalling ? (
+                <Loader2 className="h-4 w-4 animate-spin mr-1" />
+              ) : (
+                <Download className="h-4 w-4 mr-1" />
+              )}
+              {piPlugin.isInstalling
+                ? t('settings.ai.pi.installing', '安装中…')
+                : t('settings.ai.pi.installOnline', '一键下载安装')}
+            </Button>
+
+            <Button
+              variant="subtle"
+              size="sm"
+              onClick={() => setShowMirrorConfig((prev) => !prev)}
+            >
+              <Globe className="h-4 w-4 mr-1" />
+              {t('settings.ai.pi.configureMirror', '配置内网下载地址')}
+            </Button>
+
+            <Button
+              variant="subtle"
+              size="sm"
+              disabled={piPlugin.isImporting || piPlugin.isInstalling}
+              onClick={() => archiveInputRef.current?.click()}
+            >
+              {piPlugin.isImporting ? (
+                <Loader2 className="h-4 w-4 animate-spin mr-1" />
+              ) : (
+                <Upload className="h-4 w-4 mr-1" />
+              )}
+              {piPlugin.isImporting
+                ? t('settings.ai.pi.importing', '导入校验中…')
+                : t('settings.ai.pi.importArchive', '导入离线安装包 (.zip)')}
+            </Button>
+            <input
+              ref={archiveInputRef}
+              type="file"
+              accept=".zip"
+              className="hidden"
+              aria-label={t('settings.ai.pi.importArchive', '导入离线安装包 (.zip)')}
+              onChange={handleImportArchive}
+            />
+
+            <Button
+              variant="subtle"
+              size="sm"
+              disabled={!isPiInstalled || piPlugin.isVerifying}
+              onClick={handleVerifyPi}
+            >
+              {piPlugin.isVerifying ? (
+                <Loader2 className="h-4 w-4 animate-spin mr-1" />
+              ) : (
+                <Wrench className="h-4 w-4 mr-1" />
+              )}
+              {piPlugin.isVerifying
+                ? t('settings.ai.pi.verifying', '探针测试中…')
+                : t('settings.ai.pi.verifyButton', '测试模型工具调用（Tool Calling 探针）')}
+            </Button>
+
+            {isPiInstalled && (
+              <Button
+                variant="quiet"
+                size="sm"
+                disabled={piPlugin.isUninstalling}
+                onClick={handleUninstallPi}
+                className="text-destructive hover:text-destructive"
+              >
+                {piPlugin.isUninstalling ? (
+                  <Loader2 className="h-4 w-4 animate-spin mr-1" />
+                ) : (
+                  <Trash2 className="h-4 w-4 mr-1" />
+                )}
+                {piPlugin.isUninstalling
+                  ? t('settings.ai.pi.uninstalling', '卸载中…')
+                  : t('settings.ai.pi.uninstall', '卸载插件')}
+              </Button>
+            )}
+          </div>
+
+          {/* 可展开的内网镜像下载地址与预期 SHA-256 配置 */}
+          {(showMirrorConfig || Boolean(s.pi_plugin_source_url)) && (
+            <div className="grid grid-cols-1 gap-3 rounded-md border border-border bg-muted/20 p-3 sm:grid-cols-2">
+              <div className="flex min-w-0 flex-col gap-1">
+                <Label className="text-xs">
+                  {t('settings.ai.pi.mirrorUrlLabel', '内网镜像 / 下载地址（可选）')}
+                </Label>
+                <Input
+                  value={s.pi_plugin_source_url ?? ''}
+                  onChange={(e) => update({ pi_plugin_source_url: e.target.value || null })}
+                  placeholder={t(
+                    'settings.ai.pi.mirrorUrlPlaceholder',
+                    'https://intranet.example.com/packages/pi-windows-x64.zip',
+                  )}
+                />
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {t(
+                    'settings.ai.pi.mirrorUrlHint',
+                    '留空则使用官方锁定版本地址；保存设置后将持久化供后续安装使用。',
+                  )}
+                </p>
+              </div>
+              <div className="flex min-w-0 flex-col gap-1">
+                <Label className="text-xs">
+                  {t('settings.ai.pi.expectedSha256Label', '预期 SHA-256（可选）')}
+                </Label>
+                <Input
+                  value={expectedSha256}
+                  onChange={(e) => setExpectedSha256(e.target.value)}
+                  placeholder={t(
+                    'settings.ai.pi.expectedSha256Placeholder',
+                    '64 位十六进制校验值（留空使用内置锁定清单）',
+                  )}
+                />
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  {t(
+                    'settings.ai.pi.importHint',
+                    '物理断网环境可直接选择预下载的 .zip 安装包，后端将自动校验并部署。',
+                  )}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Tool Calling 探针结果展示 */}
+          {piPlugin.verifyResult && (
+            <div
+              className={cn(
+                'rounded-md border p-3 text-xs space-y-1.5',
+                piPlugin.verifyResult.binary_ok && piPlugin.verifyResult.model_tool_call_ok
+                  ? 'border-emerald-500/30 bg-emerald-500/5'
+                  : 'border-amber-500/30 bg-amber-500/5',
+              )}
+            >
+              <div className="flex flex-wrap items-center gap-3 font-medium">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1',
+                    piPlugin.verifyResult.binary_ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-destructive',
+                  )}
+                >
+                  {piPlugin.verifyResult.binary_ok ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5" />
+                  )}
+                  {piPlugin.verifyResult.binary_ok
+                    ? t('settings.ai.pi.verifyBinaryOk', 'Pi 二进制就绪（{{version}}）', {
+                        version: piPlugin.verifyResult.version || '-',
+                      })
+                    : t('settings.ai.pi.verifyBinaryFail', 'Pi 二进制不可用')}
+                </span>
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1',
+                    piPlugin.verifyResult.model_tool_call_ok
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : 'text-amber-600 dark:text-amber-400',
+                  )}
+                >
+                  {piPlugin.verifyResult.model_tool_call_ok ? (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <AlertCircle className="h-3.5 w-3.5" />
+                  )}
+                  {piPlugin.verifyResult.model_tool_call_ok
+                    ? t('settings.ai.pi.verifyToolCallOk', '当前模型支持 Tool Calling')
+                    : t(
+                        'settings.ai.pi.verifyToolCallFail',
+                        '当前模型暂不支持或未稳定通过 Tool Calling',
+                      )}
+                </span>
+                {piPlugin.verifyResult.latency_ms !== null && (
+                  <span className="font-mono text-muted-foreground">
+                    {t('settings.ai.pi.verifyLatency', '耗时 {{ms}} ms', {
+                      ms: piPlugin.verifyResult.latency_ms,
+                    })}
+                  </span>
+                )}
+              </div>
+              {piPlugin.verifyResult.diagnostic && (
+                <p className="text-muted-foreground leading-relaxed">
+                  {piPlugin.verifyResult.diagnostic}
+                </p>
+              )}
+              {!piPlugin.verifyResult.model_tool_call_ok && (
+                <p className="text-muted-foreground leading-relaxed">
+                  {t(
+                    'settings.ai.pi.verifyFallbackHint',
+                    '建议切换支持原生 Tool Calling 的模型，或切回「内置轻量引擎」。',
+                  )}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
 
         <div className="flex items-center justify-between">
           <Button variant="subtle" size="sm" onClick={addProvider}>

@@ -13,7 +13,9 @@
 [CmdletBinding()]
 param(
     [string]$PythonExe = "",
-    [switch]$MinimalExtensions
+    [switch]$MinimalExtensions,
+    [switch]$BundlePiAgent,
+    [string]$PiArchivePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +52,26 @@ Push-Location $ApiDir
 try {
     & $PythonExe -m PyInstaller duckquery.spec --noconfirm --distpath dist --workpath build
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($BundlePiAgent) {
+        $PrebuiltDir = Join-Path $ApiDir "dist\duckquery-api\assets\pi\prebuilt"
+        New-Item -ItemType Directory -Force -Path $PrebuiltDir | Out-Null
+        $TargetZip = Join-Path $PrebuiltDir "pi-windows-x64.zip"
+        if (-not [string]::IsNullOrWhiteSpace($PiArchivePath)) {
+            if (-not (Test-Path $PiArchivePath)) {
+                throw "Specified -PiArchivePath does not exist: $PiArchivePath"
+            }
+            Write-Host "  Staging offline Pi archive from $PiArchivePath -> $TargetZip"
+            Copy-Item -Force $PiArchivePath $TargetZip
+        } else {
+            $PinnedUrl = & $PythonExe -c "from core.services.pi_plugin_manager import PLATFORM_ASSETS; print(PLATFORM_ASSETS['windows-x64'].default_url)"
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($PinnedUrl)) {
+                throw "Failed to resolve pinned Pi Windows x64 download URL; pass -PiArchivePath explicitly."
+            }
+            Write-Host "  Downloading pinned Pi Windows x64 archive ($PinnedUrl) -> $TargetZip"
+            Invoke-WebRequest -Uri $PinnedUrl.Trim() -OutFile $TargetZip -UseBasicParsing
+        }
+    }
 
     & $PythonExe "scripts\frozen_smoke.py"
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

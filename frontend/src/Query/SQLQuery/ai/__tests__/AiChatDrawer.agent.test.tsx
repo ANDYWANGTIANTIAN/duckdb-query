@@ -7,6 +7,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getDuckDBTables: vi.fn().mockResolvedValue([]),
   streamAgent: vi.fn(),
+  listDatabaseConnections: vi.fn().mockResolvedValue({ success: true, connections: [] }),
+  listAiSkills: vi.fn().mockResolvedValue([]),
+  listAiSessions: vi.fn().mockResolvedValue([]),
+  getAiSession: vi.fn(),
+  forkAiSession: vi.fn(),
+  deleteAiSession: vi.fn(),
+  sendAgentUiResponse: vi.fn().mockResolvedValue({ accepted: true }),
 }));
 
 vi.mock('react-i18next', () => ({
@@ -24,14 +31,21 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/api', () => ({
   getDuckDBTables: mocks.getDuckDBTables,
   streamAgent: mocks.streamAgent,
-}));
-
-vi.mock('@/api/dataSourceApi', () => ({
-  listDatabaseConnections: vi.fn().mockResolvedValue({ success: true, connections: [] }),
+  listDatabaseConnections: mocks.listDatabaseConnections,
+  listAiSkills: mocks.listAiSkills,
+  listAiSessions: mocks.listAiSessions,
+  getAiSession: mocks.getAiSession,
+  forkAiSession: mocks.forkAiSession,
+  deleteAiSession: mocks.deleteAiSession,
+  sendAgentUiResponse: mocks.sendAgentUiResponse,
 }));
 
 vi.mock('@/api/databaseSchemasApi', () => ({
   listConnectionTablesFlat: vi.fn().mockResolvedValue([]),
+}));
+
+vi.mock('@/components/SQLHighlight', () => ({
+  SQLHighlight: ({ sql }: { sql: string }) => <pre data-testid="sql-highlight">{sql}</pre>,
 }));
 
 import { AiChatDrawer } from '../AiChatDrawer';
@@ -319,5 +333,195 @@ describe('AiChatDrawer agent mode', () => {
     fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
     await screen.findByText('一切正常');
     expect(screen.queryByText(/并重问/)).not.toBeInTheDocument();
+  });
+
+  // ---- Phase 3 & 4: True streaming, SQLHighlight + 3 actions, UI confirm, Chart, Sessions, Skills ----
+
+  it('streams text_delta directly with collapsible thinking_delta and tool_update', async () => {
+    mocks.streamAgent.mockImplementation(async (_body, { onEvent }) => {
+      onEvent({ event: 'run_started', run_id: 'r-pi', session_id: 'sess-1', limits: { steps: 10, sql_calls: 5, seconds: 90, llm_calls: 10 } });
+      onEvent({ event: 'thinking_delta', run_id: 'r-pi', delta: 'Inspecting trial balance...' });
+      onEvent({ event: 'tool_started', run_id: 'r-pi', tool_call_id: 't1', tool: 'run_query', args_summary: 'SELECT 1' });
+      onEvent({ event: 'tool_update', run_id: 'r-pi', tool_call_id: 't1', tool: 'run_query', summary: 'Scanning 5000 rows...' });
+      onEvent({ event: 'tool_completed', run_id: 'r-pi', tool_call_id: 't1', tool: 'run_query', ok: true, ui_summary: '5 rows', truncated: false, elapsed_ms: 42 });
+      onEvent({ event: 'text_delta', run_id: 'r-pi', delta: '借贷合计' });
+      onEvent({ event: 'text_delta', run_id: 'r-pi', delta: '完全平衡。' });
+      onEvent({ event: 'answer', run_id: 'r-pi', result: { content: '借贷合计完全平衡。', sql: null, evidence: [] }, termination_reason: 'completed' });
+      onEvent({ event: 'done', run_id: 'r-pi', session_id: 'sess-1', usage: { steps: 1, llm_calls: 1, tool_calls: 1, sql_calls: 1, elapsed_ms: 50 } });
+    });
+
+    render(<AiChatDrawer open onClose={() => {}} selectedTables={['trial_balance']} locale="zh" />);
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '核对试算平衡' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+
+    await screen.findByText('借贷合计完全平衡。');
+    // Collapsible thinking block can be expanded
+    fireEvent.click(screen.getByText('思考过程'));
+    expect(screen.getByText('Inspecting trial balance...')).toBeInTheDocument();
+  });
+
+  it('renders SQLHighlight and 3 action buttons on sql_edit_proposal (selection apply, new tab, run in result panel)', async () => {
+    const onInsertSQL = vi.fn();
+    const onOpenInNewTab = vi.fn();
+    const onRunInResultPanel = vi.fn();
+    const selection = { sql: 'SELECT * FROM orders', start_line: 2, start_column: 1, end_line: 2, end_column: 21 };
+
+    mocks.streamAgent.mockImplementation(async (_body, { onEvent }) => {
+      onEvent({ event: 'run_started', run_id: 'r2', session_id: null, limits: { steps: 6, sql_calls: 3, seconds: 90, llm_calls: 7 } });
+      onEvent({
+        event: 'sql_edit_proposal',
+        run_id: 'r2',
+        proposal_id: 'p1',
+        target: 'selection',
+        sql: 'SELECT order_id, amount FROM orders WHERE status = \'paid\'',
+        summary: 'Filter paid orders',
+        validated: true,
+      });
+      onEvent({ event: 'answer', run_id: 'r2', result: { content: '已生成改写建议', sql: null, evidence: [] }, termination_reason: 'completed' });
+      onEvent({ event: 'done', run_id: 'r2', session_id: null, usage: { steps: 1, llm_calls: 1, tool_calls: 1, sql_calls: 0, elapsed_ms: 15 } });
+    });
+
+    render(
+      <AiChatDrawer
+        open
+        onClose={() => {}}
+        selectedTables={['orders']}
+        currentSelection={selection}
+        onInsertSQL={onInsertSQL}
+        onOpenInNewTab={onOpenInNewTab}
+        onRunInResultPanel={onRunInResultPanel}
+        locale="zh"
+      />,
+    );
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '改写选区' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+
+    await screen.findByText('Filter paid orders');
+    expect(screen.getByTestId('sql-highlight')).toHaveTextContent("SELECT order_id, amount FROM orders WHERE status = 'paid'");
+    expect(screen.getByText('已校验')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('应用到选区'));
+    expect(onInsertSQL).toHaveBeenCalledWith(
+      "SELECT order_id, amount FROM orders WHERE status = 'paid'",
+      { target: 'selection', selection, summary: 'Filter paid orders' },
+    );
+
+    fireEvent.click(screen.getByText('新建 SQL 标签打开'));
+    expect(onOpenInNewTab).toHaveBeenCalledWith("SELECT order_id, amount FROM orders WHERE status = 'paid'");
+
+    fireEvent.click(screen.getByText('在结果区运行'));
+    expect(onRunInResultPanel).toHaveBeenCalledWith("SELECT order_id, amount FROM orders WHERE status = 'paid'");
+  });
+
+  it('renders interactive ui_request confirm card and submits confirmation via sendAgentUiResponse', async () => {
+    mocks.streamAgent.mockImplementation(async (_body, { onEvent }) => {
+      onEvent({ event: 'run_started', run_id: 'r-save', session_id: null, limits: { steps: 6, sql_calls: 3, seconds: 90, llm_calls: 7 } });
+      onEvent({
+        event: 'ui_request',
+        run_id: 'r-save',
+        request_id: 'req-1',
+        method: 'confirm',
+        title: '保存工作表到 DuckDB',
+        message: '确认将查询结果保存为表 audit_result？',
+      });
+      onEvent({ event: 'answer', run_id: 'r-save', result: { content: '等待确认保存', sql: null, evidence: [] }, termination_reason: 'completed' });
+    });
+
+    render(<AiChatDrawer open onClose={() => {}} selectedTables={['orders']} locale="zh" />);
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '保存结果表' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+
+    await screen.findByText('保存工作表到 DuckDB');
+    fireEvent.click(screen.getByRole('button', { name: '确认' }));
+
+    await waitFor(() =>
+      expect(mocks.sendAgentUiResponse).toHaveBeenCalledWith({
+        run_id: 'r-save',
+        request_id: 'req-1',
+        confirmed: true,
+      }),
+    );
+    await screen.findByText('已确认');
+  });
+
+  it('renders chart_proposal card and opens ChartView on click', async () => {
+    const onOpenChart = vi.fn();
+    mocks.streamAgent.mockImplementation(async (_body, { onEvent }) => {
+      onEvent({
+        event: 'chart_proposal',
+        run_id: 'r-chart',
+        query_id: 'q-99',
+        spec: { type: 'bar', x: 'month', y: ['revenue'], agg: 'sum', reason: '按月汇总收入趋势' },
+      });
+      onEvent({ event: 'answer', run_id: 'r-chart', result: { content: '图表已就绪', sql: null, evidence: [] }, termination_reason: 'completed' });
+    });
+
+    render(<AiChatDrawer open onClose={() => {}} selectedTables={['orders']} onOpenChart={onOpenChart} locale="zh" />);
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '画月度收入柱状图' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+
+    await screen.findByText('按月汇总收入趋势');
+    fireEvent.click(screen.getByText('在下方图表区打开'));
+    expect(onOpenChart).toHaveBeenCalledWith(
+      { type: 'bar', x: 'month', y: ['revenue'], agg: 'sum', reason: '按月汇总收入趋势' },
+      'q-99',
+    );
+  });
+
+  it('supports / skill quick-picker and sends selected skill in AgentContext', async () => {
+    let sent: Record<string, unknown> | null = null;
+    mocks.listAiSkills.mockResolvedValue([
+      { name: 'trial-balance-reconcile', title: '试算平衡核对', description: '检查期初/发生/期末勾稽' },
+    ]);
+    mocks.streamAgent.mockImplementation(async (body, { onEvent }) => {
+      sent = body as Record<string, unknown>;
+      onEvent({ event: 'answer', run_id: 'r-sk', result: { content: '核对完成', sql: null, evidence: [] }, termination_reason: 'completed' });
+    });
+
+    render(<AiChatDrawer open onClose={() => {}} selectedTables={['tb']} locale="zh" />);
+    const skillChip = await screen.findByText('/trial-balance-reconcile');
+    fireEvent.click(skillChip);
+
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '开始核对' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+    await waitFor(() => expect(sent).not.toBeNull());
+    expect((sent as unknown as { context: { skill?: string } }).context.skill).toBe('trial-balance-reconcile');
+  });
+
+  it('switches, forks, and deletes sessions via /fork and session APIs', async () => {
+    mocks.listAiSessions.mockResolvedValue([
+      { session_id: 's1', title: '应收账款账龄核对', created_at: '2026-12-14', updated_at: '2026-12-14' },
+    ]);
+    mocks.getAiSession.mockResolvedValue({
+      session_id: 's1',
+      title: '应收账款账龄核对',
+      created_at: '2026-12-14',
+      updated_at: '2026-12-14',
+      entries: [
+        { id: 'e1', role: 'user', content: '查 3 年以上挂账' },
+        { id: 'e2', role: 'assistant', content: '共发现 3 笔超 3 年应收款。' },
+      ],
+    });
+    mocks.forkAiSession.mockResolvedValue({
+      session_id: 's1-fork',
+      title: '应收账款账龄核对 (Fork)',
+      created_at: '2026-12-14',
+      updated_at: '2026-12-14',
+    });
+    mocks.streamAgent.mockImplementation(async (_body, { onEvent }) => {
+      onEvent({ event: 'run_started', run_id: 'r-s', session_id: 's1', limits: { steps: 6, sql_calls: 3, seconds: 90, llm_calls: 7 } });
+      onEvent({ event: 'answer', run_id: 'r-s', result: { content: '已记录会话', sql: null, evidence: [] }, termination_reason: 'completed' });
+      onEvent({ event: 'done', run_id: 'r-s', session_id: 's1', usage: { steps: 1, llm_calls: 1, tool_calls: 0, sql_calls: 0, elapsed_ms: 10 } });
+    });
+
+    render(<AiChatDrawer open onClose={() => {}} selectedTables={['ar']} locale="zh" />);
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '开始分析' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+    await screen.findByText('已记录会话');
+
+    // Type /fork in composer to fork active session
+    fireEvent.change(screen.getByPlaceholderText(/问数据智能体/), { target: { value: '/fork' } });
+    fireEvent.keyDown(screen.getByPlaceholderText(/问数据智能体/), { key: 'Enter' });
+    await waitFor(() => expect(mocks.forkAiSession).toHaveBeenCalledWith('s1'));
   });
 });

@@ -2,8 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ stream: vi.fn(), tables: vi.fn() }));
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string, fallback?: string, opts?: Record<string, unknown>) => Object.entries(opts ?? {}).reduce((text, [name, value]) => text.replace(`{{${name}}}`, String(value)), fallback ?? key) }) }));
-vi.mock('@/api', () => ({ streamAgent: mocks.stream, getDuckDBTables: mocks.tables }));
-vi.mock('@/api/dataSourceApi', () => ({ listDatabaseConnections: vi.fn(async () => ({ success: true, connections: [] })) }));
+vi.mock('@/api', () => ({
+  streamAgent: mocks.stream,
+  getDuckDBTables: mocks.tables,
+  listDatabaseConnections: vi.fn(async () => ({ success: true, connections: [] })),
+  listAiSkills: vi.fn(async () => []),
+  listAiSessions: vi.fn(async () => []),
+  getAiSession: vi.fn(async () => ({ session_id: 's1', title: 's1', created_at: '', updated_at: '', entries: [] })),
+  forkAiSession: vi.fn(async () => ({ session_id: 's2', title: 's2', created_at: '', updated_at: '' })),
+  deleteAiSession: vi.fn(async () => ({ deleted: true })),
+  sendAgentUiResponse: vi.fn(async () => ({ accepted: true })),
+}));
 vi.mock('@/api/databaseSchemasApi', () => ({ listConnectionTablesFlat: vi.fn(async () => []) }));
 import { AiChatDrawer } from '../AiChatDrawer';
 beforeEach(() => {

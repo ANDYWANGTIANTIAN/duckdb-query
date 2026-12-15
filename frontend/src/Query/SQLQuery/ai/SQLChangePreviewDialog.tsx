@@ -8,10 +8,18 @@ import { ensureMonacoFontsSynced } from '../monacoFontSync';
 import { getMonaco } from '../monacoSetup';
 import { useSqlEditorDarkMode } from '../useSqlEditorDarkMode';
 
-interface SQLChangePreviewDialogProps {
+export interface SQLChangePreviewDialogProps {
   beforeSql: string;
   afterSql: string;
   targetLabel: string;
+  target?: 'full' | 'selection';
+  selectionRange?: {
+    start_line: number;
+    start_column: number;
+    end_line: number;
+    end_column: number;
+  } | null;
+  summary?: string;
   stale: boolean;
   targetClosed: boolean;
   onCancel: () => void;
@@ -22,6 +30,9 @@ export function SQLChangePreviewDialog({
   beforeSql,
   afterSql,
   targetLabel,
+  target = 'full',
+  selectionRange,
+  summary,
   stale,
   targetClosed,
   onCancel,
@@ -30,6 +41,7 @@ export function SQLChangePreviewDialog({
   const { t } = useTranslation('common');
   const [host, setHost] = useState<HTMLDivElement | null>(null);
   const isDarkMode = useSqlEditorDarkMode();
+  const isSelectionTarget = target === 'selection';
 
   useEffect(() => {
     if (!host) return;
@@ -87,8 +99,28 @@ export function SQLChangePreviewDialog({
     <Dialog open onOpenChange={(open) => { if (!open) onCancel(); }}>
       <DialogContent className="flex max-h-[85dvh] w-[calc(100%-2rem)] max-w-5xl flex-col gap-4 p-5">
         <DialogHeader className="pr-6 text-left">
-          <DialogTitle>{t('query.ai.changePreview.title')}</DialogTitle>
-          <DialogDescription>{t('query.ai.changePreview.description', { target: targetLabel })}</DialogDescription>
+          <DialogTitle className="flex flex-wrap items-center gap-2">
+            <span>{t('query.ai.changePreview.title')}</span>
+            {isSelectionTarget && (
+              <span className="rounded border border-border bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">
+                {selectionRange
+                  ? `${t('query.ai.changePreview.selectionTarget', '选中区域')} L${selectionRange.start_line}:${selectionRange.start_column}–L${selectionRange.end_line}:${selectionRange.end_column}`
+                  : t('query.ai.changePreview.selectionTarget', '选中区域')}
+              </span>
+            )}
+          </DialogTitle>
+          <DialogDescription>
+            {isSelectionTarget
+              ? t(
+                  'query.ai.changePreview.selectionDescription',
+                  '仅替换 {{target}} 中选中的 SQL 片段，其余内容保持不变。',
+                  { target: targetLabel },
+                )
+              : t('query.ai.changePreview.description', { target: targetLabel })}
+          </DialogDescription>
+          {summary && (
+            <p className="text-xs text-muted-foreground">{summary}</p>
+          )}
         </DialogHeader>
         <div className="flex flex-wrap gap-4 text-xs">
           <span className="text-error">{t('query.ai.changePreview.removed')}</span>
@@ -122,7 +154,9 @@ export function SQLChangePreviewDialog({
             disabled={targetClosed || beforeSql === afterSql}
             onClick={onApply}
           >
-            {t('query.ai.changePreview.apply')}
+            {isSelectionTarget
+              ? t('query.ai.applySelection', '应用到选区')
+              : t('query.ai.changePreview.apply')}
           </Button>
         </DialogFooter>
       </DialogContent>

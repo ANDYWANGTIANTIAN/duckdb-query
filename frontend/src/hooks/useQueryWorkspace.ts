@@ -39,6 +39,7 @@ import {
   renameResultTab,
   toggleResultTabPin,
 } from '@/Query/ResultPanel/resultTabUtils';
+import { agentChatBus } from '@/Query/SQLQuery/ai/agentChatBus';
 
 export type {
   AttachDatabase,
@@ -481,8 +482,21 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       }
 
       setIsResultLoading(false);
-      const rowCount = response.data?.length ?? 0;
-      showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: rowCount }));
+      const rowCount = response.row_count ?? response.data?.length ?? 0;
+      const typeByCol = new Map(
+        (result.duckdbColumnTypes ?? []).map((c) => [c.name, c.duckdb_type]),
+      );
+      agentChatBus.setLastExecution({
+        sql,
+        status: 'success',
+        row_count: rowCount,
+        columns: (result.columns ?? []).map((name) => ({
+          name,
+          type: typeByCol.get(name) ?? 'UNKNOWN',
+        })),
+        sample_rows: (result.data ?? []).slice(0, 10),
+      });
+      showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: response.data?.length ?? 0 }));
     },
     [buildQueryResult, buildSuccessLogs, retainQueryResults, t]
   );
@@ -579,8 +593,21 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
       }
 
       setIsResultLoading(false);
-      const rowCount = response.data?.length ?? 0;
-      showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: rowCount }));
+      const rowCount = response.row_count ?? response.data?.length ?? 0;
+      const typeByCol = new Map(
+        (result.duckdbColumnTypes ?? []).map((c) => [c.name, c.duckdb_type]),
+      );
+      agentChatBus.setLastExecution({
+        sql,
+        status: 'success',
+        row_count: rowCount,
+        columns: (result.columns ?? []).map((name) => ({
+          name,
+          type: typeByCol.get(name) ?? 'UNKNOWN',
+        })),
+        sample_rows: (result.data ?? []).slice(0, 10),
+      });
+      showSuccessToast(t, 'QUERY_SUCCESS', t('query.success', { count: response.data?.length ?? 0 }));
     },
     [buildQueryResult, buildSuccessLogs, retainQueryResults, t]
   );
@@ -750,6 +777,13 @@ export const useQueryWorkspace = (): UseQueryWorkspaceReturn => {
           setSingleLastQuery({ sql, source: querySource });
         }
         setLastFailure({ sql, source: querySource, errorMessage: (error as Error).message });
+        if (!isCancelledExecutionError(error) && cancellingRequestIdRef.current !== requestId) {
+          agentChatBus.setLastExecution({
+            sql,
+            status: 'error',
+            error_message: (error as Error).message,
+          });
+        }
 
         const toastSummary = localizeSqlError(error as Error, {
           language: i18n?.language,

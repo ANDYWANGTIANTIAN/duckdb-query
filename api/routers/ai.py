@@ -20,6 +20,7 @@ from core.services import (
     ai_profiles,
     ai_config,
     ai_sql_guard,
+    pi_bridge,
     table_registry,
 )
 from core.services.ai_agent_tools import AgentRunCtx
@@ -45,6 +46,8 @@ class AISettingsPayload(BaseModel):
     features: Dict[str, Any] = {}
     timeout_seconds: int = 30
     num_retries: int = 2
+    engine: Literal["builtin", "pi"] = "builtin"
+    pi_plugin_source_url: str | None = None
 
 
 @router.get("/api/settings/ai", tags=["AI"])
@@ -109,6 +112,23 @@ class AgentScope(BaseModel):
     alias_tables: Dict[str, list[str]] = {}  # 别名 → 选中表名;未列出的别名 = 该库整库
 
 
+class AgentSelection(BaseModel):
+    sql: str
+    start_line: int = 1
+    start_column: int = 1
+    end_line: int = 1
+    end_column: int = 1
+
+
+class AgentLastExecution(BaseModel):
+    sql: str
+    status: Literal["success", "error"] = "success"
+    row_count: int | None = None
+    columns: list[Dict[str, str]] = []
+    sample_rows: list[Dict[str, Any]] = []
+    error_message: str | None = None
+
+
 class AgentContext(BaseModel):
     tables: list[str] = []
     attach_databases: list[AttachDatabase] = []
@@ -117,6 +137,10 @@ class AgentContext(BaseModel):
     scope: AgentScope | None = None
     chart_goal: Literal["auto", "trend", "compare", "share", "metric"] = "auto"
     chart_summary: Dict[str, Any] = {}
+    selection: AgentSelection | None = None
+    last_execution: AgentLastExecution | None = None
+    engine_override: Literal["builtin", "pi"] | None = None
+    skill: str | None = None
 
 
 class AgentRequest(BaseModel):
@@ -129,9 +153,22 @@ class AgentRequest(BaseModel):
     - suggest_chart: input={columns, sample}
     """
     mode: str
-    session_id: str | None = None  # 仅关联标识,不承载 mode/权限/模型;本轮不落库
+    session_id: str | None = None  # 关联标识(Pi 引擎下绑定 JSONL 会话树)
     input: Dict[str, Any] = {}
     context: AgentContext = AgentContext()
+
+
+class AgentUiResponsePayload(BaseModel):
+    run_id: str
+    request_id: str
+    confirmed: bool | None = None
+    value: str | None = None
+    cancelled: bool = False
+
+
+class SessionForkPayload(BaseModel):
+    entry_id: str | None = None
+    title: str | None = None
 
 
 def _sse(event: Dict[str, Any]) -> str:
@@ -156,10 +193,36 @@ def _scope_limits(scope: AgentScope | None) -> ai_sql_guard.ScopeLimits | None:
     return ai_sql_guard.ScopeLimits(local, aliases or None)
 
 
+def _is_pi_plugin_ready() -> bool:
+    """Check whether the optional Pi Agent plugin binary is installed."""
+    try:
+        from core.services import (  # pylint: disable=import-outside-toplevel
+            pi_plugin_manager,
+        )
+
+        return bool(pi_plugin_manager.is_pi_installed())
+    except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+        return False
+
+
+def _resolve_engine(cfg: Dict[str, Any], req: AgentRequest) -> str:
+    """Resolve effective engine ('builtin' or 'pi'), auto-falling back to builtin."""
+    desired = req.context.engine_override or str(cfg.get("engine") or "builtin")
+    if desired != "pi":
+        return "builtin"
+    # Keep lightweight single-shot chart suggestion on builtin unless explicitly overridden
+    if req.mode == "suggest_chart" and req.context.engine_override != "pi":
+        return "builtin"
+    if not _is_pi_plugin_ready():
+        logger.info("Pi engine requested but plugin is not installed; falling back to builtin")
+        return "builtin"
+    return "pi"
+
+
 def _prepare_agent(req: AgentRequest):
     """两个 transport(stream / run)的共享准备:profile 解析 + 配置校验 + ctx + runner。
 
-    绝不复制两套循环——stream 与 run 消费同一个 run_agent(同一 Engine+Profile)。
+    绝不复制两套循环——stream 与 run 消费同一个 run_agent(或 PiBridge.stream_run)。
     未知 mode 抛 UnknownAgentModeError → 400 VALIDATION_ERROR(非法判别键,非配置问题);
     配置不可用抛 AIDisabledError/AIConfigError → 400。
     """
@@ -213,11 +276,27 @@ def _prepare_agent(req: AgentRequest):
         "locale": req.context.locale,
         "chart_goal": req.context.chart_goal,
         "chart_summary": req.context.chart_summary,
+        "selection": req.context.selection.model_dump() if req.context.selection else None,
+        "last_execution": (
+            req.context.last_execution.model_dump() if req.context.last_execution else None
+        ),
+        "skill": req.context.skill,
     }
     messages = inp.get("messages") if isinstance(inp, dict) else None
-    agen = ai_agent.run_agent(
-        LLMService(cfg), profile, ctx, inp=inp, context=context_dict, messages=messages,
-    )
+    engine = _resolve_engine(cfg, req)
+    if engine == "pi":
+        agen = pi_bridge.get_pi_bridge().stream_run(
+            ctx,
+            mode=profile.mode,
+            inp=inp,
+            context=context_dict,
+            messages=messages,
+            max_sql_calls=max(profile.max_sql_calls, 12),
+        )
+    else:
+        agen = ai_agent.run_agent(
+            LLMService(cfg), profile, ctx, inp=inp, context=context_dict, messages=messages,
+        )
     return agen, ctx
 
 
@@ -254,7 +333,10 @@ async def agent_stream_route(req: AgentRequest, request: Request):
         try:
             while True:
                 if await request.is_disconnected():
-                    ai_agent_tools.interrupt_run(ctx.run_id)
+                    if pi_bridge.is_running():
+                        await pi_bridge.get_pi_bridge().abort_run(ctx.run_id)
+                    else:
+                        ai_agent_tools.interrupt_run(ctx.run_id)
                     task.cancel()
                     break
                 try:
@@ -318,27 +400,128 @@ async def agent_run_route(req: AgentRequest):
     )
 
 
+@router.post("/api/ai/agent/ui-response", tags=["AI"])
+async def agent_ui_response_route(payload: AgentUiResponsePayload):
+    """Submit a user decision for a pending Pi Extension UI request."""
+    accepted = await pi_bridge.get_pi_bridge().submit_ui_response(
+        payload.run_id,
+        payload.request_id,
+        confirmed=payload.confirmed,
+        value=payload.value,
+        cancelled=payload.cancelled,
+    )
+    if not accepted:
+        return error_json_response(
+            404,
+            "UI_REQUEST_NOT_FOUND",
+            f"No pending UI request '{payload.request_id}' for run '{payload.run_id}'",
+        )
+    return create_success_response(
+        data={"accepted": True},
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.get("/api/ai/sessions", tags=["AI"])
+def list_ai_sessions_route():
+    """List Pi Agent JSONL sessions (conversation & SQL provenance only)."""
+    items = pi_bridge.list_sessions()
+    return create_list_response(
+        items=items,
+        total=len(items),
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.get("/api/ai/sessions/{session_id}", tags=["AI"])
+def get_ai_session_route(session_id: str):
+    """Fetch a single Pi Agent session and its entries."""
+    try:
+        session = pi_bridge.get_session(session_id)
+    except ValueError as exc:
+        return error_json_response(400, MessageCode.VALIDATION_ERROR, str(exc))
+    if session is None:
+        return error_json_response(
+            404, "SESSION_NOT_FOUND", f"Session '{session_id}' not found"
+        )
+    return create_success_response(
+        data=session,
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.post("/api/ai/sessions/{session_id}/fork", tags=["AI"])
+def fork_ai_session_route(session_id: str, payload: SessionForkPayload):
+    """Fork a Pi Agent session at an optional entry_id into a new session."""
+    try:
+        forked = pi_bridge.fork_session(
+            session_id,
+            entry_id=payload.entry_id,
+            title=payload.title,
+        )
+    except ValueError as exc:
+        return error_json_response(400, MessageCode.VALIDATION_ERROR, str(exc))
+    except KeyError as exc:
+        return error_json_response(404, "ENTRY_NOT_FOUND", str(exc))
+    if forked is None:
+        return error_json_response(
+            404, "SESSION_NOT_FOUND", f"Session '{session_id}' not found"
+        )
+    return create_success_response(
+        data=forked,
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.delete("/api/ai/sessions/{session_id}", tags=["AI"])
+def delete_ai_session_route(session_id: str):
+    """Delete a Pi Agent session JSONL file."""
+    try:
+        deleted = pi_bridge.delete_session(session_id)
+    except ValueError as exc:
+        return error_json_response(400, MessageCode.VALIDATION_ERROR, str(exc))
+    if not deleted:
+        return error_json_response(
+            404, "SESSION_NOT_FOUND", f"Session '{session_id}' not found"
+        )
+    return create_success_response(
+        data={"deleted": True, "session_id": session_id},
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
 @router.get("/api/ai/agent-runs", tags=["AI"])
 def list_agent_runs(limit: int = 20):
     """Agent 运行观测(调试用):不含 prompt/key/数据行。"""
     limit = max(1, min(int(limit), 100))
     columns = [
-        "run_id", "mode", "provider", "model", "steps", "llm_calls", "tool_calls",
+        "run_id", "mode", "engine", "provider", "model", "steps", "llm_calls", "tool_calls",
         "sql_calls", "sql_rejected", "json_errors", "termination_reason", "elapsed_ms",
         "created_at",
     ]
+    legacy_columns = [c for c in columns if c != "engine"]
+    used_columns = columns
     try:
         with with_system_connection() as conn:
-            rows = conn.execute(
-                f"SELECT {', '.join(columns)} FROM system_agent_runs "
-                "ORDER BY created_at DESC LIMIT ?",
-                [limit],
-            ).fetchall()
+            try:
+                rows = conn.execute(
+                    f"SELECT {', '.join(columns)} FROM system_agent_runs "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    [limit],
+                ).fetchall()
+            except Exception:  # noqa: BLE001  旧库尚未迁移 engine 列时回退
+                used_columns = legacy_columns
+                rows = conn.execute(
+                    f"SELECT {', '.join(legacy_columns)} FROM system_agent_runs "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    [limit],
+                ).fetchall()
     except Exception:  # noqa: BLE001  表未建(尚无运行)= 空列表
         rows = []
     items = []
     for row in rows:
-        item = dict(zip(columns, row))
+        item = dict(zip(used_columns, row))
+        item.setdefault("engine", "builtin")
         if isinstance(item.get("created_at"), datetime):
             item["created_at"] = format_storage_time_for_response(item["created_at"])
         items.append(item)

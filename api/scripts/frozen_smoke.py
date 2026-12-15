@@ -354,6 +354,35 @@ def main() -> None:
         _check("xlsx over-limit status", status, 400)
         _check("xlsx over-limit error code", over_limit["error"]["code"], "XLSX_ROW_LIMIT_EXCEEDED")
 
+        # Verify bundled assets/pi/ exists in frozen dist and Pi plugin endpoints respond cleanly
+        bundle_root = binary.resolve().parent
+        pi_assets_candidates = [
+            bundle_root / "_internal" / "assets" / "pi",
+            bundle_root / "assets" / "pi",
+        ]
+        pi_assets_dir = next((p for p in pi_assets_candidates if p.is_dir()), None)
+        _check("bundled assets/pi exists", pi_assets_dir is not None, True)
+        if pi_assets_dir is not None:
+            _check(
+                "bundled assets/pi/skills exists",
+                (pi_assets_dir / "skills").is_dir(),
+                True,
+            )
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/ai/plugins/pi", timeout=10
+        ) as resp:
+            pi_status_body = json.loads(resp.read())
+        _check("pi plugin status success", pi_status_body.get("success"), True)
+        _check("pi plugin status has installed", "installed" in pi_status_body.get("data", {}), True)
+
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/api/ai/skills", timeout=10
+        ) as resp:
+            skills_body = json.loads(resp.read())
+        _check("ai skills success", skills_body.get("success"), True)
+        _check("ai skills count >= 5", len(skills_body.get("data", {}).get("items", [])) >= 5, True)
+
     except SystemExit:
         if stderr_path.exists():
             tail = stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:]

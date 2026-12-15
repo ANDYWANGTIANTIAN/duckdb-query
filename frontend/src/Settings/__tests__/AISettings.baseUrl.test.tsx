@@ -24,6 +24,41 @@ vi.mock('@/api', () => ({
 vi.mock('@tanstack/react-query', () => ({
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
 }));
+vi.mock('@/hooks/usePiPluginStatus', () => ({
+  usePiPluginStatus: () => ({
+    status: {
+      installed: false,
+      version: null,
+      expected_version: '0.5.0',
+      binary_path: null,
+      sha256_ok: false,
+      running: false,
+      engine_active: false,
+      last_verified_at: null,
+      error: null,
+    },
+    progress: {
+      status: 'idle',
+      progress_pct: 0,
+      bytes_done: 0,
+      bytes_total: 0,
+      message: null,
+    },
+    isLoading: false,
+    isError: false,
+    isDownloadingOrVerifying: false,
+    isInstalling: false,
+    isImporting: false,
+    isVerifying: false,
+    isUninstalling: false,
+    verifyResult: null,
+    install: vi.fn(),
+    importArchive: vi.fn(),
+    verify: vi.fn(),
+    uninstall: vi.fn(),
+    refetch: vi.fn(),
+  }),
+}));
 vi.mock('@/utils/toastHelpers', () => ({
   showSuccessToast: vi.fn(),
   showErrorToast: vi.fn(),

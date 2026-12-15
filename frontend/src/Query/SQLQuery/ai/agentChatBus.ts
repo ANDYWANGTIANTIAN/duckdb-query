@@ -10,18 +10,83 @@ import { useSyncExternalStore } from 'react';
 
 export type WorkbenchTabId = 'sql' | 'join' | 'set' | 'pivot' | 'explore';
 
+export interface AgentSelectionContext {
+  sql: string;
+  start_line: number;
+  start_column: number;
+  end_line: number;
+  end_column: number;
+}
+
+export interface AgentLastExecutionContext {
+  sql: string;
+  status: 'success' | 'error';
+  row_count?: number;
+  columns?: { name: string; type: string }[];
+  sample_rows?: Record<string, unknown>[];
+  error_message?: string;
+}
+
+export interface PendingChatPrompt {
+  prompt: string;
+  autoSend?: boolean;
+  selection?: AgentSelectionContext | null;
+  nonce: number;
+}
+
+export interface SelectionRangePayload {
+  start_line: number;
+  start_column: number;
+  end_line: number;
+  end_column: number;
+}
+
 interface AgentChatBusState {
   open: boolean;
   /** 各面板最近的 SQL(编辑器内容/构建器生成),供「解释/优化当前 SQL」快捷动作用 */
   sqlByTab: Partial<Record<WorkbenchTabId, string>>;
+  /** 各面板当前选区 SQL 与行列坐标 */
+  selectionByTab: Partial<Record<WorkbenchTabId, AgentSelectionContext | null>>;
+  /** 最近一次查询执行摘要（成功前 10 行样例或报错） */
+  lastExecution: AgentLastExecutionContext | null;
+  /** 外部（编辑器右键 / 结果区报错升级）发往对话栏的待消费请求 */
+  pendingPrompt: PendingChatPrompt | null;
 }
 
-let state: AgentChatBusState = { open: false, sqlByTab: {} };
+const initialState = (): AgentChatBusState => ({
+  open: false,
+  sqlByTab: {},
+  selectionByTab: {},
+  lastExecution: null,
+  pendingPrompt: null,
+});
+
+let state: AgentChatBusState = initialState();
+let promptNonce = 0;
 const listeners = new Set<() => void>();
 let inserter: ((sql: string) => void) | null = null;
+let selectionReplacer: ((sql: string, range: SelectionRangePayload) => boolean) | null = null;
+let resultRunner: ((sql: string) => void | Promise<void>) | null = null;
+let chartOpener: ((spec: Record<string, unknown>, queryId?: string) => void) | null = null;
+let promptListener: ((payload: PendingChatPrompt) => void) | null = null;
 
 function emit() {
   listeners.forEach((l) => l());
+}
+
+function selectionsEqual(
+  a: AgentSelectionContext | null | undefined,
+  b: AgentSelectionContext | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.sql === b.sql &&
+    a.start_line === b.start_line &&
+    a.start_column === b.start_column &&
+    a.end_line === b.end_line &&
+    a.end_column === b.end_column
+  );
 }
 
 export const agentChatBus = {
@@ -46,18 +111,107 @@ export const agentChatBus = {
     state = { ...state, sqlByTab: { ...state.sqlByTab, [tab]: sql } };
     emit();
   },
+  setSelection(tab: WorkbenchTabId, selection: AgentSelectionContext | null) {
+    if (selectionsEqual(state.selectionByTab[tab], selection)) return;
+    state = {
+      ...state,
+      selectionByTab: { ...state.selectionByTab, [tab]: selection },
+    };
+    emit();
+  },
+  setLastExecution(execution: AgentLastExecutionContext | null) {
+    state = { ...state, lastExecution: execution };
+    emit();
+  },
+  openChatWithPrompt(options: {
+    prompt: string;
+    autoSend?: boolean;
+    selection?: AgentSelectionContext | null;
+  }) {
+    promptNonce += 1;
+    const payload: PendingChatPrompt = {
+      prompt: options.prompt,
+      autoSend: options.autoSend,
+      selection: options.selection ?? null,
+      nonce: promptNonce,
+    };
+    state = { ...state, open: true, pendingPrompt: payload };
+    emit();
+    promptListener?.(payload);
+  },
+  sendToChat(
+    prompt: string,
+    options?: { autoSend?: boolean; selection?: AgentSelectionContext | null },
+  ) {
+    this.openChatWithPrompt({
+      prompt,
+      autoSend: options?.autoSend,
+      selection: options?.selection,
+    });
+  },
+  clearPendingPrompt(nonce?: number) {
+    if (!state.pendingPrompt) return;
+    if (nonce !== undefined && state.pendingPrompt.nonce !== nonce) return;
+    state = { ...state, pendingPrompt: null };
+    emit();
+  },
+  registerPromptListener(fn: ((payload: PendingChatPrompt) => void) | null) {
+    promptListener = fn;
+    return () => {
+      if (promptListener === fn) promptListener = null;
+    };
+  },
   /** SQL 编辑器面板挂载时注册回填函数,卸载时传 null */
   registerInserter(fn: ((sql: string) => void) | null) {
     inserter = fn;
-    return () => { if (inserter === fn) inserter = null; };
+    return () => {
+      if (inserter === fn) inserter = null;
+    };
   },
   insertSql(sql: string) {
     inserter?.(sql);
   },
+  registerSelectionReplacer(
+    fn: ((sql: string, range: SelectionRangePayload) => boolean) | null,
+  ) {
+    selectionReplacer = fn;
+    return () => {
+      if (selectionReplacer === fn) selectionReplacer = null;
+    };
+  },
+  applySelectionReplace(sql: string, range: SelectionRangePayload): boolean {
+    if (!selectionReplacer) return false;
+    return selectionReplacer(sql, range);
+  },
+  registerResultRunner(fn: ((sql: string) => void | Promise<void>) | null) {
+    resultRunner = fn;
+    return () => {
+      if (resultRunner === fn) resultRunner = null;
+    };
+  },
+  runSqlInResultPanel(sql: string) {
+    return resultRunner?.(sql);
+  },
+  registerChartOpener(
+    fn: ((spec: Record<string, unknown>, queryId?: string) => void) | null,
+  ) {
+    chartOpener = fn;
+    return () => {
+      if (chartOpener === fn) chartOpener = null;
+    };
+  },
+  openChartInResultPanel(spec: Record<string, unknown>, queryId?: string) {
+    chartOpener?.(spec, queryId);
+  },
   /** 测试用:恢复初始状态 */
   __reset() {
-    state = { open: false, sqlByTab: {} };
+    state = initialState();
+    promptNonce = 0;
     inserter = null;
+    selectionReplacer = null;
+    resultRunner = null;
+    chartOpener = null;
+    promptListener = null;
     emit();
   },
 };
