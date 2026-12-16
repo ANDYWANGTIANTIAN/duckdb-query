@@ -932,3 +932,68 @@ def test_looks_like_json_action_detection():
     assert _looks_like_json_action('{"action": "final", "result": {"content": "a"b"}}') is True
     assert _looks_like_json_action("我不能执行这个命令。") is False
     assert _looks_like_json_action("") is False
+
+
+def test_builtin_agent_emits_sql_tab_action_and_markdown_page_action(orders):
+    llm = FakeLLM([
+        json.dumps({
+            "action": "manage_sql_tab",
+            "args": {
+                "operation": "update",
+                "title": "SQL1",
+                "sql": f"SELECT count(*) AS cnt FROM {orders}",
+                "auto_execute": True,
+                "summary": "Write count query into SQL 1",
+            },
+        }),
+        json.dumps({
+            "action": "write_markdown_page",
+            "args": {
+                "operation": "create",
+                "title": "Audit Checklist",
+                "content": "# Checklist\n- Verify order totals",
+                "mode": "replace",
+            },
+        }),
+        json.dumps({
+            "action": "answer",
+            "result": {"content": "已更新 SQL 1 并创建了 Audit Checklist Markdown 页。"},
+        }),
+    ])
+    ctx = AgentRunCtx(
+        run_id="r_wb_builtin",
+        authorized_aliases=[],
+        attach_configs=[],
+        workbench_tabs=[{"id": "tab-sql-1", "title": "SQL 1", "kind": "sql", "active": True, "content": ""}],
+        active_tab_id="tab-sql-1",
+    )
+    profile = ai_profiles.get_profile("data_qa")
+
+    async def _collect_events():
+        return [
+            ev
+            async for ev in ai_agent.run_agent(
+                llm,
+                profile,
+                ctx,
+                inp={"messages": [{"role": "user", "content": "编辑 SQL1 并建 checklist"}]},
+                context={"workbench_tabs": ctx.workbench_tabs, "active_tab_id": "tab-sql-1"},
+                messages=[{"role": "user", "content": "编辑 SQL1 并建 checklist"}],
+            )
+        ]
+
+    events = asyncio.run(_collect_events())
+    sql_ev = next((e for e in events if e["event"] == "sql_tab_action"), None)
+    md_ev = next((e for e in events if e["event"] == "markdown_page_action"), None)
+    assert sql_ev is not None
+    assert sql_ev["tab_id"] == "tab-sql-1"
+    assert sql_ev["safe"] is True
+    assert sql_ev["validated"] is True
+    assert sql_ev["auto_execute"] is True
+
+    assert md_ev is not None
+    assert md_ev["title"] == "Audit Checklist"
+    assert md_ev["operation"] == "create"
+
+    ans = _final(events)
+    assert ans is not None and ans["termination_reason"] == "completed"

@@ -292,7 +292,7 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 
 > **1.3.0 破坏性升级**:5 个旧独立 LLM 服务(chat/nl-to-sql/error-doctor/explain-sql/suggest-chart)已合并为**单一 Agent Engine + 多 Profile**。所有 AI 调用统一走 `POST /api/ai/agent/{stream,run}`,请求体 `{ mode, session_id?, input, context }`,由 `mode` 判别 Profile(prompt/工具/预算/输出模型/失败策略)。**禁止**按 `session_id` 前缀判断功能:`session_id` 仅作会话关联,`run_id` 标识单次执行/取消/观测,`mode` 决定行为。
 >
-> AI **默认关闭**;供应商 `api_key` 服务端 **Fernet 加密**存储,读取接口返回掩码 `****`、从不回传明文。AI 起草的 SQL 永远只填入编辑器、**绝不自动执行**;**数据智能体**(`mode=data_qa`)例外且仅限:自行执行**只读、限行(≤100)、限次(≤3)、可取消**的探查 SELECT,范围限本地表与本次请求授权的连接别名,其最终产出的 SQL 同样只填入编辑器。AI 上下文除表结构外还带**本地表的有界数据样例**(≤3 行样本 + 低基数文本列取值,随 prompt 发给所配置的 LLM 供应商;联邦表不预采样,智能体对联邦表的取值验证走上述受授权的探查查询)。
+> AI **默认关闭**;供应商 `api_key` 服务端 **Fernet 加密**存储,读取接口返回掩码 `****`、从不回传明文。AI 起草的 SQL 默认填入编辑器;**数据智能体**(`mode=data_qa`)允许自行执行**只读、限行(≤100)、限次(builtin ≤6 / Pi ≤12)、可取消**的探查 SELECT,范围限本地表与本次请求授权的连接别名,并可通过 `manage_sql_tab` 创建/修改/执行 SQL 页签(服务端强制执行只读 `is_select_only` + `ai_sql_guard` + `EXPLAIN` 校验,未同时通过 `safe && validated` 时强制 `auto_execute=false`)及通过 `write_markdown_page` 创建/更新 Markdown 页签。AI 上下文除表结构外还带**本地表的有界数据样例**(≤3 行样本 + 低基数文本列取值,随 prompt 发给所配置的 LLM 供应商;联邦表不预采样,智能体对联邦表的取值验证走上述受授权的探查查询)。
 
 | 方法 | 路径 | 请求 | 成功体 | 前端入口 |
 |------|------|------|--------|----------|
@@ -316,9 +316,13 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 | GET | `/api/ai/agent-runs` | `limit?`(≤100) | **列表** `items[]`: `run_id`,`mode`,`engine`,`provider`,`model`,`steps`,`llm_calls`,`tool_calls`,`sql_calls`,`sql_rejected`,`json_errors`,`termination_reason`,`elapsed_ms`,`created_at`(应用时区 ISO) | （调试/观测,暂无 FE 入口） |
 
 **AgentRequest**：`{ mode, session_id?, input, context }`。
-`context` 字段（向后兼容旧字段）：
-- 基础：`tables[]`, `attach_databases[]`, `current_sql?`, `locale`, `scope?`, `chart_goal?`, `chart_summary?`
-- Pi 工作台扩展：
+`context` 字段（全部可选，向后兼容旧字段）：
+- 基础：`tables[]`, `attach_databases[]`, `current_sql?`, `locale`, `scope?`（`null` 表示全范围不逐表限制）, `include_all_datasources?`（默认 `false`；为 `true` 且 `attach_databases` 为空时按单别名容错方式自动加载全部已配置外部连接）, `chart_goal?`, `chart_summary?`
+- 工作台上下文与引用表（builtin 与 Pi 双引擎共用）：
+  - `workbench_tabs?: { id: string, title: string, kind: "sql" | "markdown" | "join" | "set" | "pivot" | "explore", active?: boolean, content?: string }[]`（服务端截断单页 4000 字符、总计 12000 字符）
+  - `active_tab_id?: string | null`
+  - `referenced_tables?: { ref: string, display?: string | null, source?: "local" | "external", connection_id?: string | null, connection_name?: string | null, db_type?: string | null, alias?: string | null, schema?: string | null }[]`（仅作为聚焦提示注入结构/样例并确保对应外部连接挂载，**绝不**构成问数范围限制）
+- Pi / 编辑器扩展：
   - `selection?: { sql: string, start_line: number, start_column: number, end_line: number, end_column: number }`
   - `last_execution?: { sql: string, status: "success" | "error", row_count?: number, columns?: { name: string, type: string }[], sample_rows?: Record<string, unknown>[], error_message?: string }`
   - `engine_override?: "builtin" | "pi"`
@@ -336,9 +340,9 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 
 > 失败策略与终止码：`typed_error` → **error 事件**,`termination_reason=output_invalid`;`reject`/`fallback` → **answer 事件**,`result` 为 `null`(或 fallback),`termination_reason` 为 `output_invalid`(输出模型校验失败)或 `sql_validation_failed`(`generate_sql`/`repair_sql` 的 `EXPLAIN` 干跑失败)。故 `answer` 的 `termination_reason` 不只是 `completed`。
 >
-> **`data_qa` 的三个终止动作 `final` / `answer` / `refuse`**：`final` 是**带数据的答复**——模型只提交本轮成功 `run_query` 的内部 `query_id`；后端据该 ID 回填实际执行的 `sql`，并从 SQL AST 提取真实业务表生成 `evidence[]`，不采信模型自报的 SQL/证据。不存在、失败或未读取真实表的查询 ID（如 `SELECT 1` / `SELECT CURRENT_DATE`）一律拒绝并回喂纠错；预算耗尽仍不达标 → **error 事件**、`termination_reason=ungrounded_final`，绝不 `completed`。`answer` 用于无需查数的解释/普通回答，`refuse` 用于写入、文件、越权或缺少作用域；二者均由后端强制 `sql=null` / `evidence=[]`，仅 `refuse` 可产生范围外表建议。`query_id` 只属于模型内部协议，对外 `result` 仍是 `{content, sql|null, evidence[]}`，前端与 MCP 参数不变。
+> **`data_qa` 的三个终止动作 `final` / `answer` / `refuse`**：`final` 是**带数据的答复**——模型只提交本轮成功 `run_query` 的内部 `query_id`；后端据该 ID 回填实际执行的 `sql`，并从 SQL AST 提取真实业务表生成 `evidence[]`，不采信模型自报的 SQL/证据。不存在、失败或未读取真实表的查询 ID（如 `SELECT 1` / `SELECT CURRENT_DATE`）一律拒绝并回喂纠错；预算耗尽仍不达标 → **error 事件**、`termination_reason=ungrounded_final`，绝不 `completed`。`answer` 用于无需查数的解释、纯工作台编辑/模板操作或普通回答，`refuse` 用于写入、文件、越权或缺少作用域；二者均由后端强制 `sql=null` / `evidence=[]`，仅 `refuse` 可产生范围外表建议。`query_id` 只属于模型内部协议，对外 `result` 仍是 `{content, sql|null, evidence[]}`，前端与 MCP 参数不变。
 >
-> **`safe` 由后端派生,不采信模型**：`generate_sql`/`repair_sql` 结果里的 `safe` **不在 output_model**(模型若在 `result` 里带 `safe`,`model_dump()` 阶段被丢弃),而由后端 `finalize` 用 AST 只读判定(`is_select_only`)重算并追加——`generate_sql.safe = SQL 为单条只读 SELECT`;`repair_sql` 中 `fixed_sql` 非只读 SELECT 时 `fixed_sql` 抹为 `null` 且 `safe=false`。前端(`ResultPanel`)据 `safe` 决定是否允许"应用修复 SQL",故此值必须服务端可信,不能让 LLM 决定。
+> **`safe` 由后端派生,不采信模型**：`generate_sql`/`repair_sql` 结果里的 `safe` **不在 output_model**(模型若在 `result` 里带 `safe`,`model_dump()` 阶段被丢弃),而由后端 `finalize` 用 AST 只读判定(`is_select_only`)重算并追加——`generate_sql.safe = SQL 为单条只读 SELECT`;`repair_sql` 中 `fixed_sql` 非只读 SELECT 时 `fixed_sql` 抹为 `null` 且 `safe=false`。前端(`ResultPanel`)据 `safe` 决定是否允许"应用修复 SQL",故此值必须服务端可信,不能让 LLM 决定。`sql_tab_action` 的 `safe` 与 `validated` 同理由后端权威计算，且仅当 `safe && validated` 时才允许 `auto_execute=true`。
 
 **SSE 事件**（每条 `event:` + 单行 `data:` JSON,均含 `run_id`;`answer` 与 `error` 互斥,`done` 恒为最后一条;15s 无事件发注释行心跳）:
 
@@ -347,10 +351,12 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 | `run_started` | `{run_id, session_id\|null, engine?: "builtin"\|"pi", limits:{steps, sql_calls, seconds, llm_calls}}` |
 | `text_delta` | `{run_id, delta}`（Pi 引擎真流式正文增量） |
 | `thinking_delta` | `{run_id, delta}`（Pi 引擎可选折叠思考过程增量） |
-| `tool_started` | `{run_id, tool_call_id, tool, args_summary}`（`tool` 取值含 `search_tables` / `describe_tables` / `inspect_table` / `profile_table` / `validate_sql` / `run_query` / `propose_sql_edit` / `propose_chart` / `propose_save_table`） |
+| `tool_started` | `{run_id, tool_call_id, tool, args_summary}`（`tool` 取值含 `search_tables` / `describe_tables` / `inspect_table` / `profile_table` / `validate_sql` / `run_query` / `manage_sql_tab` / `write_markdown_page` / `propose_sql_edit` / `propose_chart` / `propose_save_table`） |
 | `tool_update` | `{run_id, tool_call_id, tool, summary}`（长查询/工具执行进度更新） |
 | `tool_completed` | `{run_id, tool_call_id, tool, ok, ui_summary, truncated, elapsed_ms}` |
-| `sql_edit_proposal` | `{run_id, proposal_id, target: "selection" \| "full" \| "new_tab", sql, summary, validated: boolean}` |
+| `sql_tab_action` | `{run_id, action_id, operation: "create" \| "update" \| "execute", tab_id: string \| null, title, sql, summary, validated: boolean, safe: boolean, auto_execute: boolean}`（builtin 与 Pi 双引擎共用；服务端安全闸强制 `not (safe and validated) => auto_execute=false`） |
+| `markdown_page_action` | `{run_id, action_id, operation: "create" \| "update", tab_id: string \| null, title, content, mode: "replace" \| "append", summary}`（builtin 与 Pi 双引擎共用；单页上限 200 KB） |
+| `sql_edit_proposal` | `{run_id, proposal_id, target: "selection" \| "full" \| "new_tab", sql, summary, validated: boolean}`（向后兼容保留） |
 | `chart_proposal` | `{run_id, spec: ChartSpec, query_id}` |
 | `ui_request` | `{run_id, request_id, method: "confirm" \| "select" \| "input", title, message, options?, payload?}`（Extension UI 阻塞审批请求，前端经 `POST /api/ai/agent/ui-response` 回传） |
 | `answer` | `{run_id, result\|null, termination_reason: completed\|output_invalid\|sql_validation_failed}`（`result` 为该 mode 的 output_model 或 `null`;`data_qa` 的 `result.sql` 仅供插入编辑器） |
@@ -358,14 +364,17 @@ BY NAME、LIMIT、预览 vs 执行语义见 [QUERY_BEHAVIOR_ZH.md](QUERY_BEHAVIO
 | `done` | `{run_id, session_id\|null, usage:{steps, llm_calls, tool_calls, sql_calls, elapsed_ms}}` |
 
 **内部工具回调端点（`routers/ai_internal_tools.py`，仅供本机 Pi Extension 调用，无前端入口）**：
-- 强制仅允许 `127.0.0.1` / `::1` 来源且携带启动期随机高熵请求头 `X-Internal-Token`（否则返回 `403`），并绑定有效 `run_id` 上下文：
+- 强制仅允许 `127.0.0.1` / `::1` 来源且携带启动期随机高熵请求头 `X-Internal-Token`（否则返回 `403`），并绑定有效 `run_id` 上下文（请求体 `run_id` 可选，为空时回落至当前持锁 Pi 运行的 `run_id`；非空但未知的 `run_id` 仍返回 `403 INVALID_RUN_CONTEXT`）：
   - `POST /api/ai/internal/tools/search-tables`
   - `POST /api/ai/internal/tools/describe-tables`
   - `POST /api/ai/internal/tools/inspect-table`
   - `POST /api/ai/internal/tools/profile-table`
   - `POST /api/ai/internal/tools/validate-sql`
   - `POST /api/ai/internal/tools/run-query`
-  - `POST /api/ai/internal/tools/save-table`（须校验前端 `ui-response` `confirmed=true` 签发的一次性审批令牌 `approval_token`）
+  - `POST /api/ai/internal/tools/sql-tab-action`（校验安全闸与解析页签目标，返回 `sql_tab_action` 载荷）
+  - `POST /api/ai/internal/tools/markdown-page-action`（解析 Markdown 页签与大小上限，返回 `markdown_page_action` 载荷）
+  - `POST /api/ai/internal/tools/prepare-save-table`（校验 SQL 并在后端登记待确认的 save-table 负载，供 `ctx.ui.confirm` 布尔确认流使用）
+  - `POST /api/ai/internal/tools/save-table`（须校验前端 `ui-response` `confirmed=true` 签发的一次性审批令牌或对应已确认审批记录）
 
 取消:客户端断开连接即取消(服务端中断在跑查询，Pi 引擎同时发送 RPC `abort` 并调用 `interrupt_run`);执行中的探查查询也可经 `POST /api/query/cancel/{run_id}` 中断。
 

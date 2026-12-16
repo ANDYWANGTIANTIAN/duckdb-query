@@ -13,8 +13,9 @@ import asyncio
 import logging
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
 
 import duckdb
 from pydantic import BaseModel
@@ -42,6 +43,8 @@ ROW_CAP = 100
 OBS_BYTE_CAP = 8192
 QUERY_TIMEOUT_S = 20
 _SEARCH_CAP = 20
+_LOCAL_QUALIFIERS = {"main", "main_db", "memory"}
+_MARKDOWN_MAX_BYTES = 200 * 1024
 
 
 @dataclass
@@ -52,6 +55,7 @@ class ToolResult:
     truncated: bool = False
     elapsed_ms: int = 0
     ok: bool = True
+    side_effect_events: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,9 @@ class AgentRunCtx:
     scope_limits: Optional["ai_sql_guard.ScopeLimits"] = None
     #   用户在对话里选定的问数范围:None = 未逐表限制(整库可问,与收紧前一致);
     #   本地空集 = 本地不在范围内。目录注入与 run_query 闸共用这一份事实
+    workbench_tabs: List[Dict[str, Any]] = field(default_factory=list)
+    active_tab_id: Optional[str] = None
+    referenced_tables: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -107,8 +114,30 @@ class DescribeTablesArgs(BaseModel):
     tables: List[str] = []
 
 
+class ValidateSqlArgs(BaseModel):
+    sql: str
+
+
 class RunQueryArgs(BaseModel):
     sql: str
+
+
+class ManageSqlTabArgs(BaseModel):
+    operation: Literal["create", "update", "execute"] = "create"
+    tab_id: Optional[str] = None
+    title: Optional[str] = None
+    sql: Optional[str] = None
+    auto_execute: bool = False
+    summary: str = ""
+
+
+class WriteMarkdownPageArgs(BaseModel):
+    operation: Literal["create", "update"] = "create"
+    tab_id: Optional[str] = None
+    title: str = "AI Report"
+    content: str
+    mode: Literal["replace", "append"] = "replace"
+    summary: str = ""
 
 
 def _clip(text: str, cap: int = OBS_BYTE_CAP) -> tuple[str, bool]:
@@ -118,20 +147,122 @@ def _clip(text: str, cap: int = OBS_BYTE_CAP) -> tuple[str, bool]:
     return raw[:cap].decode("utf-8", errors="ignore") + "\n…(truncated)", True
 
 
+def _parse_table_identifier(raw_name: str) -> Tuple[str, str, bool]:
+    """Parse table reference into (alias_lower, leaf_name, is_external_alias).
+
+    Strips double quotes around segments and recognizes local DuckDB qualifiers
+    (main, main_db, memory) so e.g. ``main.orders`` or ``"pg".public.t`` work cleanly.
+    """
+    cleaned = (raw_name or "").strip()
+    parts = [p.strip().strip('"') for p in cleaned.split(".") if p.strip()]
+    if not parts:
+        return "", "", False
+    leaf = parts[-1]
+    if len(parts) >= 2:
+        alias = parts[0].lower()
+        return alias, leaf, alias not in _LOCAL_QUALIFIERS
+    return "", leaf, False
+
+
+def normalize_tab_title(title: Optional[str]) -> str:
+    """Normalize tab title for fuzzy matching (e.g. 'SQL1' matches 'SQL 1')."""
+    return re.sub(r"\s+", "", (title or "").strip()).lower()
+
+
+def resolve_workbench_tab(
+    tabs: Sequence[Dict[str, Any]],
+    *,
+    kind: str,
+    tab_id: Optional[str] = None,
+    title: Optional[str] = None,
+    active_tab_id: Optional[str] = None,
+    fallback_active: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Resolve an open workbench tab by exact id, normalized title, or active fallback."""
+    candidates = [t for t in tabs if isinstance(t, dict) and str(t.get("kind") or "") == kind]
+    if not candidates:
+        return None
+    req_id = (tab_id or "").strip()
+    if req_id:
+        for tab in candidates:
+            if str(tab.get("id") or "").strip() == req_id:
+                return tab
+    norm_title = normalize_tab_title(title)
+    if norm_title:
+        for tab in candidates:
+            if normalize_tab_title(str(tab.get("title") or "")) == norm_title:
+                return tab
+    # Also allow tab_id containing a human title such as "SQL1"
+    if req_id:
+        norm_id_as_title = normalize_tab_title(req_id)
+        for tab in candidates:
+            if normalize_tab_title(str(tab.get("title") or "")) == norm_id_as_title:
+                return tab
+    if fallback_active:
+        if active_tab_id:
+            for tab in candidates:
+                if str(tab.get("id") or "").strip() == active_tab_id:
+                    return tab
+        for tab in candidates:
+            if tab.get("active"):
+                return tab
+    return None
+
+
 def _search_tables(ctx: AgentRunCtx, args: SearchTablesArgs) -> ToolResult:
     t0 = time.time()
     needle = (args.query or "").strip().lower()
-    with with_duckdb_connection() as con:
-        rows = con.execute(
-            """
-            SELECT table_name, estimated_size FROM duckdb_tables()
-            WHERE NOT internal AND database_name = current_database()
-              AND schema_name = 'main'
-            """
-        ).fetchall()
-    names = [r[0] for r in rows if not r[0].lower().startswith("system_")]
-    sizes = {r[0]: int(r[1] or 0) for r in rows}
-    registry = table_registry.sync(names)
+    try:
+        with with_duckdb_connection() as con:
+            table_rows = con.execute(
+                """
+                SELECT table_name, estimated_size FROM duckdb_tables()
+                WHERE NOT internal AND database_name = current_database()
+                  AND schema_name = 'main'
+                """
+            ).fetchall()
+            try:
+                view_rows = con.execute(
+                    """
+                    SELECT view_name FROM duckdb_views()
+                    WHERE NOT internal AND database_name = current_database()
+                      AND schema_name = 'main'
+                    """
+                ).fetchall()
+            except Exception:  # noqa: BLE001  # pylint: disable=broad-except
+                view_rows = []
+        sizes = {
+            r[0]: int(r[1] or 0)
+            for r in table_rows
+            if not str(r[0]).lower().startswith("system_")
+        }
+        view_names = {
+            str(r[0])
+            for r in view_rows
+            if r and r[0] and not str(r[0]).lower().startswith("system_")
+        }
+        seen_lower: set[str] = set()
+        names: List[str] = []
+        for r in table_rows:
+            tname = str(r[0])
+            if tname.lower().startswith("system_") or tname.lower() in seen_lower:
+                continue
+            seen_lower.add(tname.lower())
+            names.append(tname)
+        for vname in sorted(view_names):
+            if vname.lower() in seen_lower:
+                continue
+            seen_lower.add(vname.lower())
+            names.append(vname)
+        registry = table_registry.sync(names)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+        msg = duckdb_error_message(exc)[:280]
+        return ToolResult(
+            model_text=f"error: failed to list local catalog: {msg}",
+            ui_summary=f"search failed: {msg[:80]}",
+            ok=False,
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
     names.sort(key=lambda n: (registry.get(n) or {}).get("sort_seq") or 0, reverse=True)
     if needle:
         names = [n for n in names if needle in n.lower()]
@@ -145,7 +276,10 @@ def _search_tables(ctx: AgentRunCtx, args: SearchTablesArgs) -> ToolResult:
     for n in shown_local:
         created = (registry.get(n) or {}).get("created_at")
         created_s = f", created {str(created)[:16]}" if created else ""
-        lines.append(f"- {n} (~{sizes.get(n, 0)} rows{created_s})")
+        if n in view_names and n not in sizes:
+            lines.append(f"- {n} (view{created_s})")
+        else:
+            lines.append(f"- {n} (~{sizes.get(n, 0)} rows{created_s})")
     for qn in shown_remote:
         lines.append(f"- {qn} (attached, query by this qualified name)")
     if ctx.authorized_aliases:
@@ -328,12 +462,55 @@ def _discover_attached_tables(ctx: AgentRunCtx, needle: str) -> List[str]:
     return out
 
 
+def attach_configs_fault_tolerant(
+    con,
+    attach_configs: Sequence[Tuple[str, Dict[str, Any]]],
+    *,
+    deadline_monotonic: Optional[float] = None,
+    query_id: Optional[str] = None,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Attach each DuckDB-supported external database independently.
+
+    Returns ``(attached_aliases, failed_alias_errors)`` so one unreachable external
+    database never blocks local queries or other healthy external databases.
+    """
+    attached: List[str] = []
+    failed: Dict[str, str] = {}
+    for alias, cfg in duckdb_attach_configs(list(attach_configs)):
+        try:
+            kwargs: Dict[str, Any] = {}
+            if deadline_monotonic is not None:
+                kwargs["deadline_monotonic"] = deadline_monotonic
+            if query_id is not None:
+                kwargs["query_id"] = query_id
+            attached.extend(attach_databases_on_connection(con, [(alias, cfg)], **kwargs))
+        except duckdb.InterruptException:
+            raise
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+            logger.warning("agent attach alias '%s' failed: %s", alias, exc)
+            failed[alias.lower()] = duckdb_error_message(exc)[:200]
+    return attached, failed
+
+
 def _inspect_table(ctx: AgentRunCtx, args: InspectTableArgs) -> ToolResult:
     t0 = time.time()
     name = args.table.strip()
-    is_alias = "." in name
-    if is_alias:
-        alias = name.split(".", 1)[0].lower()
+    if not name:
+        return ToolResult(
+            model_text="error: table name is required",
+            ui_summary="missing table name",
+            ok=False,
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
+    alias, leaf, is_external = _parse_table_identifier(name)
+    if leaf.lower().startswith("system_"):
+        return ToolResult(
+            model_text=f"error: system table is not allowed: {leaf}",
+            ui_summary="system table blocked",
+            ok=False,
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
+    if is_external:
         if alias not in {a.lower() for a in ctx.authorized_aliases}:
             return ToolResult(
                 model_text=f"error: alias '{alias}' is not authorized in this conversation",
@@ -345,8 +522,15 @@ def _inspect_table(ctx: AgentRunCtx, args: InspectTableArgs) -> ToolResult:
         with with_duckdb_connection() as con:
             attached: list[str] = []
             try:
-                if is_alias and ctx.attach_configs:
-                    attached = attach_databases_on_connection(con, duckdb_attach_configs(ctx.attach_configs))
+                if is_external and ctx.attach_configs:
+                    attached, failed = attach_configs_fault_tolerant(con, ctx.attach_configs)
+                    if alias in failed:
+                        return ToolResult(
+                            model_text=f"error: failed to attach alias '{alias}': {failed[alias]}",
+                            ui_summary=f"inspect {name} failed",
+                            ok=False,
+                            elapsed_ms=int((time.time() - t0) * 1000),
+                        )
                 ref = format_qualified_table_reference(name)
                 remote = doris_relation_columns(ref, ctx.attach_configs)
                 rows = [(col["name"], col["type"]) for col in remote] if remote is not None else (
@@ -354,7 +538,7 @@ def _inspect_table(ctx: AgentRunCtx, args: InspectTableArgs) -> ToolResult:
                 )
                 cols = ", ".join(f"{r[0]} {r[1]}" for r in rows)
                 parts = [f"{name}({cols})"]
-                if not is_alias:
+                if not is_external:
                     block = schema_sampler.sample_table_block(
                         con, ref, [(r[0], r[1]) for r in rows]
                     )
@@ -406,18 +590,26 @@ def _describe_tables(ctx: AgentRunCtx, args: DescribeTablesArgs) -> ToolResult:
     dropped = max(0, len(names) - _DESCRIBE_CAP)
     names = names[:_DESCRIBE_CAP]
     authorized = {a.lower() for a in ctx.authorized_aliases}
+    parsed_names = [(name, *_parse_table_identifier(name)) for name in names]
+    needs_attach = any(is_ext for _, _, _, is_ext in parsed_names)
     lines: List[str] = []
     ok_count = 0
     try:
         with with_duckdb_connection() as con:
             attached: list[str] = []
+            failed: Dict[str, str] = {}
             try:
-                if any("." in n for n in names) and ctx.attach_configs:
-                    attached = attach_databases_on_connection(con, duckdb_attach_configs(ctx.attach_configs))
-                for name in names:
-                    alias = name.split(".", 1)[0].lower() if "." in name else ""
-                    if alias and alias not in authorized:
+                if needs_attach and ctx.attach_configs:
+                    attached, failed = attach_configs_fault_tolerant(con, ctx.attach_configs)
+                for name, alias, leaf, is_external in parsed_names:
+                    if leaf.lower().startswith("system_"):
+                        lines.append(f"{name}: error: system table is not allowed: {leaf}")
+                        continue
+                    if is_external and alias not in authorized:
                         lines.append(f"{name}: error: alias '{alias}' is not authorized")
+                        continue
+                    if is_external and alias in failed:
+                        lines.append(f"{name}: error: failed to attach alias '{alias}': {failed[alias]}")
                         continue
                     try:
                         ref = format_qualified_table_reference(name)
@@ -454,6 +646,323 @@ def _describe_tables(ctx: AgentRunCtx, args: DescribeTablesArgs) -> ToolResult:
         ok=ok_count > 0,
         truncated=truncated,
         elapsed_ms=int((time.time() - t0) * 1000),
+    )
+
+
+def validate_sql_sync(ctx: AgentRunCtx, sql: str) -> Dict[str, Any]:
+    """Run read-only guard, federated ATTACH (incl. Doris), and EXPLAIN dry-run validation.
+
+    Never raises unhandled exceptions; always returns a structured dict with
+    authoritative ``safe``, ``valid``, ``ok``, ``tables``, ``error``, ``elapsed_ms``.
+    """
+    t0 = time.time()
+    cleaned = (sql or "").strip().rstrip(";")
+    if not cleaned:
+        return {
+            "ok": False,
+            "valid": False,
+            "safe": False,
+            "error": "SQL statement is empty",
+            "tables": [],
+            "elapsed_ms": 0,
+        }
+    if not is_select_only(cleaned):
+        return {
+            "ok": False,
+            "valid": False,
+            "safe": False,
+            "error": "Only a single read-only SELECT statement is allowed",
+            "tables": [],
+            "elapsed_ms": int((time.time() - t0) * 1000),
+        }
+    allowed, reason = ai_sql_guard.check_sql(
+        cleaned, ctx.authorized_aliases, ctx.scope_limits
+    )
+    if not allowed:
+        return {
+            "ok": False,
+            "valid": False,
+            "safe": False,
+            "error": reason,
+            "tables": [],
+            "elapsed_ms": int((time.time() - t0) * 1000),
+        }
+
+    try:
+        with with_duckdb_connection() as con:
+            attached: List[str] = []
+            try:
+                if ctx.attach_configs:
+                    attached, _failed = attach_configs_fault_tolerant(
+                        con, ctx.attach_configs
+                    )
+                has_doris = len(duckdb_attach_configs(ctx.attach_configs)) != len(
+                    ctx.attach_configs
+                )
+                with structured_duckdb_errors(con):
+                    if has_doris:
+                        from core.database.federated_execution import (  # pylint: disable=import-outside-toplevel
+                            federated_execution_scope,
+                        )
+
+                        with federated_execution_scope(
+                            con, cleaned, ctx.attach_configs, ctx.run_id
+                        ) as execution:
+                            ok, syntax_err = validate_query_syntax(
+                                execution.sql, con=con
+                            )
+                    else:
+                        ok, syntax_err = validate_query_syntax(cleaned, con=con)
+            finally:
+                if attached:
+                    detach_databases_on_connection(con, attached)
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+        return {
+            "ok": False,
+            "valid": False,
+            "safe": True,
+            "error": duckdb_error_message(exc)[:400],
+            "tables": [],
+            "elapsed_ms": int((time.time() - t0) * 1000),
+        }
+
+    if not ok:
+        return {
+            "ok": False,
+            "valid": False,
+            "safe": True,
+            "error": duckdb_error_message(syntax_err)[:400],
+            "tables": [],
+            "elapsed_ms": int((time.time() - t0) * 1000),
+        }
+    tables = ai_sql_guard.extract_physical_tables(cleaned)
+    return {
+        "ok": True,
+        "valid": True,
+        "safe": True,
+        "sql": cleaned,
+        "tables": tables,
+        "error": None,
+        "elapsed_ms": int((time.time() - t0) * 1000),
+    }
+
+
+def _validate_sql(ctx: AgentRunCtx, args: ValidateSqlArgs) -> ToolResult:
+    """Builtin dry-run SQL validation tool (parity with Pi validate_sql)."""
+    res = validate_sql_sync(ctx, args.sql)
+    valid = bool(res.get("valid"))
+    if valid:
+        tables = ", ".join(res.get("tables") or []) or "(none)"
+        return ToolResult(
+            model_text=f"SQL is valid. Referenced tables: {tables}",
+            ui_summary="SQL validated",
+            data=res,
+            ok=True,
+            elapsed_ms=int(res.get("elapsed_ms") or 0),
+        )
+    err_msg = str(res.get("error") or "unknown validation error")
+    return ToolResult(
+        model_text=f"SQL validation failed: {err_msg}",
+        ui_summary=f"validation failed: {err_msg[:80]}",
+        data=res,
+        ok=False,
+        elapsed_ms=int(res.get("elapsed_ms") or 0),
+    )
+
+
+def execute_manage_sql_tab(
+    ctx: AgentRunCtx,
+    args: ManageSqlTabArgs,
+    *,
+    action_id: Optional[str] = None,
+) -> ToolResult:
+    """Create, update, or execute a SQL workbench tab with server-side safety gate."""
+    t0 = time.time()
+    op = args.operation
+    resolved_tab: Optional[Dict[str, Any]] = None
+    if op in ("update", "execute"):
+        has_explicit_target = bool((args.tab_id or "").strip() or (args.title or "").strip())
+        resolved_tab = resolve_workbench_tab(
+            ctx.workbench_tabs,
+            kind="sql",
+            tab_id=args.tab_id,
+            title=args.title,
+            active_tab_id=ctx.active_tab_id,
+            fallback_active=not has_explicit_target,
+        )
+
+    raw_sql = (args.sql or "").strip()
+    if op == "execute" and not raw_sql and resolved_tab is not None:
+        raw_sql = str(resolved_tab.get("content") or "").strip()
+
+    if not raw_sql:
+        return ToolResult(
+            model_text="error: SQL statement is required (and target SQL tab has no SQL content)",
+            ui_summary="SQL tab action failed: missing SQL",
+            ok=False,
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
+
+    val = validate_sql_sync(ctx, raw_sql)
+    safe = bool(val.get("safe", False))
+    validated = bool(val.get("valid", False))
+    wants_execute = bool(args.auto_execute) or (op == "execute")
+    # HARD SERVER-SIDE SAFETY GATE: never allow auto_execute unless BOTH safe AND validated
+    effective_auto_execute = bool(wants_execute and safe and validated)
+
+    resolved_tab_id: Optional[str] = None
+    if op != "create":
+        if resolved_tab is not None:
+            resolved_tab_id = str(resolved_tab.get("id") or "") or None
+        elif (args.tab_id or "").strip():
+            resolved_tab_id = (args.tab_id or "").strip()
+
+    if op == "create":
+        resolved_title = (args.title or "").strip() or "AI SQL"
+    elif resolved_tab is not None:
+        resolved_title = str(resolved_tab.get("title") or "").strip() or (
+            (args.title or "").strip() or "SQL"
+        )
+    else:
+        resolved_title = (args.title or "").strip() or (args.tab_id or "").strip() or "AI SQL"
+
+    summary_text = (args.summary or "").strip()
+    if not summary_text:
+        if op == "create":
+            summary_text = f"Created SQL tab '{resolved_title}'"
+        elif op == "update":
+            summary_text = f"Updated SQL tab '{resolved_title}'"
+        else:
+            summary_text = f"Execute SQL tab '{resolved_title}'"
+
+    aid = (action_id or "").strip() or f"act_{uuid.uuid4().hex[:10]}"
+    cleaned_sql = raw_sql.rstrip(";")
+    action_data: Dict[str, Any] = {
+        "run_id": ctx.run_id,
+        "action_id": aid,
+        "operation": op,
+        "tab_id": resolved_tab_id,
+        "title": resolved_title,
+        "sql": cleaned_sql,
+        "summary": summary_text,
+        "validated": validated,
+        "safe": safe,
+        "auto_execute": effective_auto_execute,
+    }
+    sse_event = {"event": "sql_tab_action", **action_data}
+
+    err_detail = str(val.get("error") or "")
+    if wants_execute and not effective_auto_execute:
+        model_text = (
+            f"SQL tab action ({op}, title={resolved_title!r}, tab_id={resolved_tab_id!r}) "
+            f"had auto_execute forced to false by safety gate "
+            f"(safe={safe}, validated={validated}): {err_detail}"
+        )
+        ui_summary = f"blocked auto-execute on {resolved_title}: {err_detail[:60]}"
+        ok = op != "execute"
+    elif not (safe and validated):
+        model_text = (
+            f"SQL tab action ({op}, title={resolved_title!r}, tab_id={resolved_tab_id!r}) "
+            f"emitted with validation warning (safe={safe}, validated={validated}): {err_detail}"
+        )
+        ui_summary = f"{op} {resolved_title} (unvalidated)"
+        ok = True
+    else:
+        exec_note = " and queued for execution" if effective_auto_execute else ""
+        model_text = (
+            f"Applied validated SQL tab action ({op}, title={resolved_title!r}, "
+            f"tab_id={resolved_tab_id!r}){exec_note}."
+        )
+        ui_summary = (
+            f"{op} & run {resolved_title}" if effective_auto_execute else f"{op} {resolved_title}"
+        )
+        ok = True
+
+    return ToolResult(
+        model_text=model_text,
+        ui_summary=ui_summary[:180],
+        data={**action_data, "error": err_detail or None},
+        ok=ok,
+        elapsed_ms=int((time.time() - t0) * 1000),
+        side_effect_events=[sse_event],
+    )
+
+
+def execute_write_markdown_page(
+    ctx: AgentRunCtx,
+    args: WriteMarkdownPageArgs,
+    *,
+    action_id: Optional[str] = None,
+) -> ToolResult:
+    """Create or update a Markdown workbench page tab (capped at 200 KB)."""
+    t0 = time.time()
+    op = args.operation
+    raw_content = args.content or ""
+    if not raw_content.strip():
+        return ToolResult(
+            model_text="error: markdown content must be non-empty",
+            ui_summary="markdown write failed: empty content",
+            ok=False,
+            elapsed_ms=int((time.time() - t0) * 1000),
+        )
+
+    encoded = raw_content.encode("utf-8")
+    truncated = False
+    if len(encoded) > _MARKDOWN_MAX_BYTES:
+        raw_content = (
+            encoded[:_MARKDOWN_MAX_BYTES].decode("utf-8", errors="ignore")
+            + "\n\n...(truncated at 200 KB)"
+        )
+        truncated = True
+
+    resolved_tab = resolve_workbench_tab(
+        ctx.workbench_tabs,
+        kind="markdown",
+        tab_id=args.tab_id,
+        title=args.title,
+        active_tab_id=ctx.active_tab_id,
+        fallback_active=(op == "update" and not (args.tab_id or "").strip() and not (args.title or "").strip()),
+    )
+
+    resolved_tab_id: Optional[str] = None
+    if resolved_tab is not None:
+        resolved_tab_id = str(resolved_tab.get("id") or "") or None
+    elif op == "update" and (args.tab_id or "").strip():
+        resolved_tab_id = (args.tab_id or "").strip()
+
+    resolved_title = (args.title or "").strip() or (
+        str(resolved_tab.get("title") or "").strip() if resolved_tab is not None else "AI Report"
+    )
+    resolved_op: Literal["create", "update"] = (
+        "update" if (op == "update" or resolved_tab_id is not None) else "create"
+    )
+    summary_text = (args.summary or "").strip() or (
+        f"{'Updated' if resolved_op == 'update' else 'Created'} Markdown page '{resolved_title}'"
+    )
+    aid = (action_id or "").strip() or f"md_{uuid.uuid4().hex[:10]}"
+
+    action_data: Dict[str, Any] = {
+        "run_id": ctx.run_id,
+        "action_id": aid,
+        "operation": resolved_op,
+        "tab_id": resolved_tab_id,
+        "title": resolved_title,
+        "content": raw_content,
+        "mode": args.mode,
+        "summary": summary_text,
+    }
+    sse_event = {"event": "markdown_page_action", **action_data}
+    return ToolResult(
+        model_text=(
+            f"Emitted Markdown page action ({resolved_op}, title={resolved_title!r}, "
+            f"tab_id={resolved_tab_id!r}, mode={args.mode}, chars={len(raw_content)})."
+        ),
+        ui_summary=f"{resolved_op} markdown '{resolved_title}'"[:180],
+        data=action_data,
+        truncated=truncated,
+        ok=True,
+        elapsed_ms=int((time.time() - t0) * 1000),
+        side_effect_events=[sse_event],
     )
 
 
@@ -513,7 +1022,7 @@ def _execute_guarded_query(
             rows = [tuple(record[name] for name in columns) for record in records]
     except duckdb.InterruptException:
         raise
-    except duckdb.Error as exc:
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
         return ToolResult(
             model_text=(
                 "error: query execution failed: "
@@ -544,28 +1053,41 @@ def _execute_guarded(
 ) -> ToolResult:
     """同步执行体:跑在线程里,由 interruptible_connection 提供真实中断。"""
     started_at = time.time()
-    with interruptible_connection(ctx.run_id, sql) as con:
-        attached: list[str] = []
-        try:
-            if ctx.attach_configs:
-                attached = attach_databases_on_connection(
-                    con,
-                    duckdb_attach_configs(ctx.attach_configs),
-                    deadline_monotonic=deadline_monotonic,
-                    query_id=ctx.run_id,
-                )
-            with structured_duckdb_errors(con):
-                result = _execute_guarded_query(
-                    ctx,
-                    sql,
-                    con,
-                    started_at,
-                )
-            finalize_query_if_not_cancelled(ctx.run_id)
-            return result
-        finally:
-            if attached:
-                detach_databases_on_connection(con, attached)
+    try:
+        with interruptible_connection(ctx.run_id, sql) as con:
+            attached: list[str] = []
+            try:
+                if ctx.attach_configs:
+                    attached, _failed = attach_configs_fault_tolerant(
+                        con,
+                        ctx.attach_configs,
+                        deadline_monotonic=deadline_monotonic,
+                        query_id=ctx.run_id,
+                    )
+                with structured_duckdb_errors(con):
+                    result = _execute_guarded_query(
+                        ctx,
+                        sql,
+                        con,
+                        started_at,
+                    )
+                finalize_query_if_not_cancelled(ctx.run_id)
+                return result
+            finally:
+                if attached:
+                    detach_databases_on_connection(con, attached)
+    except duckdb.InterruptException:
+        raise
+    except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+        return ToolResult(
+            model_text=(
+                "error: query execution failed: "
+                f"{duckdb_error_message(exc)[:280]}"
+            ),
+            ui_summary="query execution failed",
+            ok=False,
+            elapsed_ms=int((time.time() - started_at) * 1000),
+        )
 
 
 async def run_query_async(
@@ -663,7 +1185,7 @@ def build_registry() -> Dict[str, AgentTool]:
     return {
         "search_tables": AgentTool(
             name="search_tables",
-            description="find tables in the catalog (newest first, with creation time)",
+            description="find tables and views in the catalog (newest first, with creation time)",
             args_model=SearchTablesArgs,
             handler=_search_tables,
         ),
@@ -680,11 +1202,35 @@ def build_registry() -> Dict[str, AgentTool]:
             args_model=DescribeTablesArgs,
             handler=_describe_tables,
         ),
+        "validate_sql": AgentTool(
+            name="validate_sql",
+            description="dry-run validate a read-only DuckDB SELECT via guard and EXPLAIN",
+            args_model=ValidateSqlArgs,
+            handler=_validate_sql,
+        ),
         "run_query": AgentTool(
             name="run_query",
             description="run one read-only DuckDB SELECT (row limit enforced)",
             args_model=RunQueryArgs,
             handler=None,  # async 特例,循环里直连 run_query_async
+        ),
+        "manage_sql_tab": AgentTool(
+            name="manage_sql_tab",
+            description=(
+                "create, update, or execute a SQL workbench tab by tab_id or title "
+                "(e.g. 'SQL 1'); auto_execute requires passing server read-only & EXPLAIN checks"
+            ),
+            args_model=ManageSqlTabArgs,
+            handler=execute_manage_sql_tab,
+        ),
+        "write_markdown_page": AgentTool(
+            name="write_markdown_page",
+            description=(
+                "create or update a Markdown report/note tab in the workbench "
+                "(supports mode='replace' or 'append')"
+            ),
+            args_model=WriteMarkdownPageArgs,
+            handler=execute_write_markdown_page,
         ),
     }
 

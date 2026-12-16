@@ -53,10 +53,33 @@ export interface AgentLastExecutionContext {
   error_message?: string;
 }
 
+export interface AgentWorkbenchTab {
+  id: string;
+  title: string;
+  kind: 'sql' | 'markdown' | 'join' | 'set' | 'pivot' | 'explore';
+  active: boolean;
+  content?: string;
+}
+
+export interface AgentReferencedTable {
+  ref: string;
+  display?: string;
+  source: 'local' | 'external';
+  connection_id?: string;
+  connection_name?: string;
+  db_type?: string;
+  alias?: string;
+  schema?: string;
+}
+
 export interface AgentContext {
   tables?: string[];
   attach_databases?: { alias: string; connection_id: string }[];
   scope?: AgentScopePayload;
+  include_all_datasources?: boolean;
+  workbench_tabs?: AgentWorkbenchTab[];
+  active_tab_id?: string | null;
+  referenced_tables?: AgentReferencedTable[];
   current_sql?: string;
   locale?: 'zh' | 'en';
   chart_goal?: 'auto' | 'trend' | 'compare' | 'share' | 'metric';
@@ -123,6 +146,30 @@ export type AgentEvent =
       sql: string;
       summary: string;
       validated: boolean;
+    }
+  | {
+      event: 'sql_tab_action';
+      run_id?: string;
+      action_id: string;
+      operation: 'create' | 'update' | 'execute';
+      tab_id?: string | null;
+      title: string;
+      sql: string;
+      summary?: string;
+      validated?: boolean;
+      safe?: boolean;
+      auto_execute?: boolean;
+    }
+  | {
+      event: 'markdown_page_action';
+      run_id?: string;
+      action_id: string;
+      operation: 'create' | 'update';
+      tab_id?: string | null;
+      title: string;
+      content: string;
+      mode?: 'replace' | 'append';
+      summary?: string;
     }
   | {
       event: 'chart_proposal';

@@ -10,9 +10,10 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip';
-import { TableContextMenu } from './ContextMenu';
+import { TableContextMenu, buildAgentReferencedTable } from './ContextMenu';
 import type { SelectedTableObject } from '@/types/SelectedTable';
 import { queueWorkbenchCommand } from '../workbenchCommands';
+import { DUCKQUERY_TABLE_DRAG_MIME } from '../SQLQuery/ai/agentChatBus';
 import { generateExternalTableReference } from '@/utils/sqlUtils';
 import { buildFormattedTableSelectSQL, formatTableDDL } from '@/utils/sqlFormatter';
 import { showErrorToast, showSuccessToast } from '@/utils/toastHelpers';
@@ -60,6 +61,8 @@ interface TableItemButtonProps {
   isSelected: boolean;
   isInspected?: boolean;
   disabled: boolean;
+  draggable?: boolean;
+  onDragStart?: (e: React.DragEvent<HTMLDivElement>) => void;
   onClick: (e: React.MouseEvent) => void;
   onKeyDown: (e: React.KeyboardEvent) => void;
   children: React.ReactNode;
@@ -67,11 +70,27 @@ interface TableItemButtonProps {
 }
 
 const TableItemButton = forwardRef<HTMLDivElement, TableItemButtonProps>(
-  ({ isSelected, isInspected, disabled, onClick, onKeyDown, children, className, ...props }, ref) => (
+  (
+    {
+      isSelected,
+      isInspected,
+      disabled,
+      draggable,
+      onDragStart,
+      onClick,
+      onKeyDown,
+      children,
+      className,
+      ...props
+    },
+    ref
+  ) => (
     <div
       ref={ref}
       role="button"
       tabIndex={disabled ? -1 : 0}
+      draggable={draggable}
+      onDragStart={onDragStart}
       onClick={onClick}
       onKeyDown={onKeyDown}
       className={[
@@ -261,6 +280,23 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
     e.stopPropagation();
   }, []);
 
+  const canDrag = !disabled && !batchMode;
+
+  const handleDragStart = React.useCallback(
+    (e: React.DragEvent<HTMLDivElement>) => {
+      if (!canDrag) return;
+      if ((e.target as HTMLElement).closest('button, [role="checkbox"]')) {
+        e.preventDefault();
+        return;
+      }
+      const referenced = buildAgentReferencedTable(table);
+      e.dataTransfer.setData(DUCKQUERY_TABLE_DRAG_MIME, JSON.stringify(referenced));
+      e.dataTransfer.setData('text/plain', referenced.ref);
+      e.dataTransfer.effectAllowed = 'copy';
+    },
+    [canDrag, table],
+  );
+
   return (
     <TableContextMenu
       table={table}
@@ -275,6 +311,8 @@ export const TableItem = forwardRef<HTMLDivElement, TableItemProps>(({
         isSelected={batchMode ? batchChecked : isSelected}
         isInspected={!batchMode && isInspected}
         disabled={disabled}
+        draggable={canDrag}
+        onDragStart={handleDragStart}
         onClick={handleClick}
         onKeyDown={handleKeyDown}
         className={getIndentClass(level)}

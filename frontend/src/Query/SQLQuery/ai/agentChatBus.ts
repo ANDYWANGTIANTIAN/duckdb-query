@@ -7,8 +7,11 @@
  * store,不引状态库。
  */
 import { useSyncExternalStore } from 'react';
+import type { AgentReferencedTable } from '@/api';
 
-export type WorkbenchTabId = 'sql' | 'join' | 'set' | 'pivot' | 'explore';
+export type WorkbenchTabId = 'sql' | 'markdown' | 'join' | 'set' | 'pivot' | 'explore';
+
+export const DUCKQUERY_TABLE_DRAG_MIME = 'application/x-duckquery-table';
 
 export interface AgentSelectionContext {
   sql: string;
@@ -51,6 +54,8 @@ interface AgentChatBusState {
   lastExecution: AgentLastExecutionContext | null;
   /** 外部（编辑器右键 / 结果区报错升级）发往对话栏的待消费请求 */
   pendingPrompt: PendingChatPrompt | null;
+  /** 外部（数据源右键「引用到 AI 对话」）推送的待消费引用表 */
+  pendingReferencedTables: AgentReferencedTable[];
 }
 
 const initialState = (): AgentChatBusState => ({
@@ -59,6 +64,7 @@ const initialState = (): AgentChatBusState => ({
   selectionByTab: {},
   lastExecution: null,
   pendingPrompt: null,
+  pendingReferencedTables: [],
 });
 
 let state: AgentChatBusState = initialState();
@@ -69,6 +75,7 @@ let selectionReplacer: ((sql: string, range: SelectionRangePayload) => boolean) 
 let resultRunner: ((sql: string) => void | Promise<void>) | null = null;
 let chartOpener: ((spec: Record<string, unknown>, queryId?: string) => void) | null = null;
 let promptListener: ((payload: PendingChatPrompt) => void) | null = null;
+let openRequester: (() => void) | null = null;
 
 function emit() {
   listeners.forEach((l) => l());
@@ -137,6 +144,7 @@ export const agentChatBus = {
     };
     state = { ...state, open: true, pendingPrompt: payload };
     emit();
+    openRequester?.();
     promptListener?.(payload);
   },
   sendToChat(
@@ -154,6 +162,36 @@ export const agentChatBus = {
     if (nonce !== undefined && state.pendingPrompt.nonce !== nonce) return;
     state = { ...state, pendingPrompt: null };
     emit();
+  },
+  addReferencedTable(table: AgentReferencedTable) {
+    const normalizedRef = table.ref.trim();
+    if (!normalizedRef) return;
+    const exists = state.pendingReferencedTables.some((item) => item.ref === normalizedRef);
+    const nextPending = exists
+      ? state.pendingReferencedTables.map((item) =>
+          item.ref === normalizedRef ? { ...item, ...table, ref: normalizedRef } : item,
+        )
+      : [...state.pendingReferencedTables, { ...table, ref: normalizedRef }];
+    state = {
+      ...state,
+      open: true,
+      pendingReferencedTables: nextPending,
+    };
+    emit();
+    openRequester?.();
+  },
+  consumeReferencedTables(): AgentReferencedTable[] {
+    if (state.pendingReferencedTables.length === 0) return [];
+    const consumed = state.pendingReferencedTables;
+    state = { ...state, pendingReferencedTables: [] };
+    emit();
+    return consumed;
+  },
+  registerOpenRequester(fn: (() => void) | null) {
+    openRequester = fn;
+    return () => {
+      if (openRequester === fn) openRequester = null;
+    };
   },
   registerPromptListener(fn: ((payload: PendingChatPrompt) => void) | null) {
     promptListener = fn;
@@ -212,6 +250,7 @@ export const agentChatBus = {
     resultRunner = null;
     chartOpener = null;
     promptListener = null;
+    openRequester = null;
     emit();
   },
 };

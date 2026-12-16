@@ -545,6 +545,7 @@
 }
 @layer base {
   :root {
+    color-scheme: light;
     /* Graphite redesign · light ("cool paper"). Source of truth: DESIGN.md. */
     --background: 240 14.3% 98.6%;
     --foreground: 222.9 13.7% 10%;
@@ -650,6 +651,7 @@
 
 @layer base {
   .dark {
+    color-scheme: dark;
     /* Graphite redesign · dark (default scene: long sessions, any light) */
     --background: 220 16.7% 7.1%;
     --foreground: 216 11.1% 91.2%;

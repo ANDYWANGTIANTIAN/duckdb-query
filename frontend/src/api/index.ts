@@ -268,6 +268,8 @@ export {
     type AgentMode,
     type AgentRequest,
     type AgentContext,
+    type AgentWorkbenchTab,
+    type AgentReferencedTable,
     type AgentScopePayload,
     type AgentSelectionContext,
     type AgentLastExecutionColumn,

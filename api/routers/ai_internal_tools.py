@@ -19,7 +19,7 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import duckdb
 from fastapi import APIRouter, Request
@@ -33,14 +33,12 @@ from core.data.file_datasource_manager import (
     build_table_metadata_snapshot,
     file_datasource_manager,
 )
-from core.database.duckdb_engine import validate_query_syntax, with_duckdb_connection
+from core.database.doris_source import doris_relation_columns
 from core.database.duckdb_pool import interruptible_connection
 from core.database.federated_attach import (
-    attach_databases_on_connection,
     create_ordered_query_staging_table,
     detach_databases_on_connection,
     drop_query_staging_table,
-    duckdb_attach_configs,
     finalize_query_if_not_cancelled,
     format_qualified_table_reference,
     publish_query_staging_table,
@@ -50,8 +48,10 @@ from core.services.ai_agent_tools import (
     AgentRunCtx,
     DescribeTablesArgs,
     InspectTableArgs,
+    ManageSqlTabArgs,
     RunQueryArgs,
     SearchTablesArgs,
+    WriteMarkdownPageArgs,
 )
 from core.services.ai_sql_validation import is_select_only
 from utils.response_helpers import (
@@ -86,14 +86,45 @@ class _ApprovalEntry:
     expires_at: float
 
 
+@dataclass
+class _PendingSaveTable:
+    run_id: str
+    table_name: str
+    sql: str
+    expires_at: float
+
+
 _RUN_LOCK = threading.Lock()
 _ACTIVE_RUNS: Dict[str, _ActiveRunEntry] = {}
 _APPROVAL_TOKENS: Dict[str, _ApprovalEntry] = {}
+_PENDING_SAVE_TABLES: Dict[str, _PendingSaveTable] = {}
+_CURRENT_PI_RUN_ID: Optional[str] = None
 
 
 def get_internal_token() -> str:
     """Return the process-random internal authentication token."""
     return _INTERNAL_TOKEN
+
+
+def set_current_pi_run_id(run_id: str) -> None:
+    """Record the currently executing serialized Pi run_id for empty-run_id fallback."""
+    global _CURRENT_PI_RUN_ID  # pylint: disable=global-statement
+    with _RUN_LOCK:
+        _CURRENT_PI_RUN_ID = (run_id or "").strip() or None
+
+
+def clear_current_pi_run_id(run_id: Optional[str] = None) -> None:
+    """Clear the current Pi run_id (only if matching when ``run_id`` is provided)."""
+    global _CURRENT_PI_RUN_ID  # pylint: disable=global-statement
+    with _RUN_LOCK:
+        if run_id is None or _CURRENT_PI_RUN_ID == run_id:
+            _CURRENT_PI_RUN_ID = None
+
+
+def get_current_pi_run_id() -> Optional[str]:
+    """Return the active serialized Pi run_id, or None if idle."""
+    with _RUN_LOCK:
+        return _CURRENT_PI_RUN_ID
 
 
 def register_active_run(
@@ -109,9 +140,13 @@ def register_active_run(
 
 
 def unregister_active_run(run_id: str) -> None:
-    """Remove an active run context and purge any unused approval tokens for it."""
+    """Remove an active run context and purge any unused approval/pending tokens for it."""
+    global _CURRENT_PI_RUN_ID  # pylint: disable=global-statement
     with _RUN_LOCK:
         _ACTIVE_RUNS.pop(run_id, None)
+        _PENDING_SAVE_TABLES.pop(run_id, None)
+        if _CURRENT_PI_RUN_ID == run_id:
+            _CURRENT_PI_RUN_ID = None
         stale = [tok for tok, entry in _APPROVAL_TOKENS.items() if entry.run_id == run_id]
         for tok in stale:
             _APPROVAL_TOKENS.pop(tok, None)
@@ -134,6 +169,41 @@ def _hash_sql(sql: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def register_pending_save_table(run_id: str, table_name: str, sql: str) -> None:
+    """Register a validated save-table request awaiting user confirmation via ctx.ui.confirm."""
+    now = time.monotonic()
+    with _RUN_LOCK:
+        _PENDING_SAVE_TABLES[run_id] = _PendingSaveTable(
+            run_id=run_id,
+            table_name=table_name.strip(),
+            sql=sql.strip().rstrip(";"),
+            expires_at=now + _APPROVAL_TTL_S,
+        )
+
+
+def peek_pending_save_table(run_id: str) -> Optional[Dict[str, str]]:
+    """Return the pending save-table payload for ``run_id`` if present and unexpired."""
+    now = time.monotonic()
+    with _RUN_LOCK:
+        item = _PENDING_SAVE_TABLES.get(run_id)
+        if item is None:
+            return None
+        if item.expires_at < now:
+            _PENDING_SAVE_TABLES.pop(run_id, None)
+            return None
+        return {
+            "action": "save_table",
+            "table_name": item.table_name,
+            "sql": item.sql,
+        }
+
+
+def clear_pending_save_table(run_id: str) -> None:
+    """Discard any pending unconfirmed save-table request for ``run_id``."""
+    with _RUN_LOCK:
+        _PENDING_SAVE_TABLES.pop(run_id, None)
+
+
 def mint_save_table_approval(run_id: str, table_name: str, sql: str) -> str:
     """Mint a one-time approval token after user confirms a save-table UI request."""
     token = secrets.token_urlsafe(24)
@@ -145,6 +215,7 @@ def mint_save_table_approval(run_id: str, table_name: str, sql: str) -> str:
         expires_at=now + _APPROVAL_TTL_S,
     )
     with _RUN_LOCK:
+        _PENDING_SAVE_TABLES.pop(run_id, None)
         expired = [k for k, v in _APPROVAL_TOKENS.items() if v.expires_at < now]
         for key in expired:
             _APPROVAL_TOKENS.pop(key, None)
@@ -158,24 +229,51 @@ def consume_save_table_approval(
     table_name: str,
     sql: str,
 ) -> bool:
-    """Verify and atomically consume a one-time save-table approval token."""
-    if not token:
-        return False
+    """Verify and atomically consume a one-time save-table approval.
+
+    Supports both explicit ``approval_token`` (legacy/mock Pi) and empty-token
+    lookup for real Pi where ``ctx.ui.confirm()`` resolves to a plain boolean
+    after ``submit_ui_response(confirmed=True)`` has minted the approval entry.
+    """
     now = time.monotonic()
+    target_table = table_name.strip()
+    sql_digest = _hash_sql(sql)
     with _RUN_LOCK:
-        entry = _APPROVAL_TOKENS.get(token)
-        if entry is None:
-            return False
-        if entry.expires_at < now:
+        if token:
+            entry = _APPROVAL_TOKENS.get(token)
+            if entry is None:
+                return False
+            if entry.expires_at < now:
+                _APPROVAL_TOKENS.pop(token, None)
+                return False
+            if (
+                entry.run_id != run_id
+                or entry.table_name != target_table
+                or entry.sql_hash != sql_digest
+            ):
+                return False
             _APPROVAL_TOKENS.pop(token, None)
+            return True
+
+        # Empty token: match an explicitly minted one-time approval for this exact (run, table, sql)
+        matched_key: Optional[str] = None
+        expired_keys: List[str] = []
+        for tok, entry in _APPROVAL_TOKENS.items():
+            if entry.expires_at < now:
+                expired_keys.append(tok)
+                continue
+            if (
+                entry.run_id == run_id
+                and entry.table_name == target_table
+                and entry.sql_hash == sql_digest
+            ):
+                matched_key = tok
+                break
+        for key in expired_keys:
+            _APPROVAL_TOKENS.pop(key, None)
+        if matched_key is None:
             return False
-        if (
-            entry.run_id != run_id
-            or entry.table_name != table_name.strip()
-            or entry.sql_hash != _hash_sql(sql)
-        ):
-            return False
-        _APPROVAL_TOKENS.pop(token, None)
+        _APPROVAL_TOKENS.pop(matched_key, None)
         return True
 
 
@@ -190,9 +288,14 @@ def _is_loopback_client(request: Request) -> bool:
 
 def _authorize_internal_request(
     request: Request,
-    run_id: str,
+    run_id: str = "",
 ) -> Tuple[Optional[_ActiveRunEntry], Optional[Any]]:
-    """Validate loopback origin, X-Internal-Token, and active run_id."""
+    """Validate loopback origin, X-Internal-Token, and active run_id.
+
+    When ``run_id`` is empty (as under real ``pi --mode rpc`` where custom prompt
+    fields are not forwarded into extensions), fall back to the active serialized
+    Pi run_id. Non-empty unknown ``run_id`` values are always rejected with 403.
+    """
     if not _is_loopback_client(request):
         return None, error_json_response(
             403,
@@ -206,54 +309,84 @@ def _authorize_internal_request(
             "FORBIDDEN",
             "Invalid or missing internal authentication token",
         )
-    entry = _get_active_run_entry(run_id)
+    requested_id = (run_id or "").strip()
+    effective_run_id = requested_id if requested_id else (get_current_pi_run_id() or "")
+    entry = _get_active_run_entry(effective_run_id) if effective_run_id else None
     if entry is None:
         return None, error_json_response(
             403,
             "INVALID_RUN_CONTEXT",
-            f"Run context is not active: {run_id}",
+            f"Run context is not active: {requested_id}",
         )
     return entry, None
 
 
 class _SearchTablesBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     query: str = ""
 
 
 class _DescribeTablesBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     tables: List[str] = []
 
 
 class _InspectTableBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     table: str
 
 
 class _ProfileTableBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     table: str
     max_columns: int = _PROFILE_COL_CAP
 
 
 class _ValidateSqlBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     sql: str
 
 
 class _RunQueryBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     sql: str
     query_id: Optional[str] = None
 
 
+class _PrepareSaveTableBody(BaseModel):
+    run_id: str = ""
+    sql: str
+    table_name: str
+
+
 class _SaveTableBody(BaseModel):
-    run_id: str
+    run_id: str = ""
     sql: str
     table_name: str
     approval_token: str = ""
     overwrite: bool = False
+
+
+class _SqlTabActionBody(BaseModel):
+    run_id: str = ""
+    operation: Literal["create", "update", "execute"] = "create"
+    tab_id: Optional[str] = None
+    title: Optional[str] = None
+    sql: Optional[str] = None
+    auto_execute: bool = False
+    summary: str = ""
+    action_id: Optional[str] = None
+
+
+class _MarkdownPageActionBody(BaseModel):
+    run_id: str = ""
+    operation: Literal["create", "update"] = "create"
+    tab_id: Optional[str] = None
+    title: str = "AI Report"
+    content: str = ""
+    mode: Literal["replace", "append"] = "replace"
+    summary: str = ""
+    action_id: Optional[str] = None
 
 
 def _tool_result_payload(result: ai_agent_tools.ToolResult) -> Dict[str, Any]:
@@ -362,22 +495,38 @@ def _profile_table_sync(
     t0 = time.time()
     cap = max(1, min(int(max_columns), _PROFILE_COL_CAP))
     ref = format_qualified_table_reference(table_name)
-    is_alias = "." in table_name.strip()
+    alias, _leaf, is_external = ai_agent_tools._parse_table_identifier(table_name)  # pylint: disable=protected-access
 
     with interruptible_connection(ctx.run_id, f"SUMMARIZE {ref}") as con:
         attached: List[str] = []
         try:
-            if is_alias and ctx.attach_configs:
-                attached = attach_databases_on_connection(
+            if is_external and ctx.attach_configs:
+                attached, failed = ai_agent_tools.attach_configs_fault_tolerant(
                     con,
-                    duckdb_attach_configs(ctx.attach_configs),
+                    ctx.attach_configs,
                     deadline_monotonic=deadline_monotonic,
                     query_id=ctx.run_id,
                 )
+                if alias in failed:
+                    return {
+                        "ok": False,
+                        "model_text": f"error: failed to attach alias '{alias}': {failed[alias]}",
+                        "ui_summary": f"profile {table_name} failed",
+                        "stats": [],
+                        "columns_profiled": 0,
+                        "total_columns": 0,
+                        "truncated": False,
+                        "elapsed_ms": int((time.time() - t0) * 1000),
+                    }
             with structured_duckdb_errors(con):
-                desc_rows = con.execute(f"DESCRIBE {ref}").fetchall()
-                total_cols = len(desc_rows)
-                selected_cols = [str(row[0]) for row in desc_rows[:cap]]
+                remote_cols = doris_relation_columns(ref, ctx.attach_configs)
+                if remote_cols is not None:
+                    total_cols = len(remote_cols)
+                    selected_cols = [str(col["name"]) for col in remote_cols[:cap]]
+                else:
+                    desc_rows = con.execute(f"DESCRIBE {ref}").fetchall()
+                    total_cols = len(desc_rows)
+                    selected_cols = [str(row[0]) for row in desc_rows[:cap]]
                 if not selected_cols:
                     return {
                         "ok": False,
@@ -390,9 +539,22 @@ def _profile_table_sync(
                         "elapsed_ms": int((time.time() - t0) * 1000),
                     }
                 col_expr = ", ".join(quote_identifier(col) for col in selected_cols)
-                cursor = con.execute(f"SUMMARIZE SELECT {col_expr} FROM {ref}")
-                col_names = [d[0] for d in (cursor.description or [])]
-                raw_rows = cursor.fetchall()
+                select_sql = f"SELECT {col_expr} FROM {ref}"
+                if remote_cols is not None:
+                    from core.database.federated_execution import (  # pylint: disable=import-outside-toplevel
+                        federated_execution_scope,
+                    )
+
+                    with federated_execution_scope(
+                        con, select_sql, ctx.attach_configs, ctx.run_id
+                    ) as execution:
+                        cursor = con.execute(f"SUMMARIZE {execution.sql}")
+                        col_names = [d[0] for d in (cursor.description or [])]
+                        raw_rows = cursor.fetchall()
+                else:
+                    cursor = con.execute(f"SUMMARIZE {select_sql}")
+                    col_names = [d[0] for d in (cursor.description or [])]
+                    raw_rows = cursor.fetchall()
             finalize_query_if_not_cancelled(ctx.run_id)
         finally:
             if attached:
@@ -435,14 +597,15 @@ def _profile_table_sync(
         lines.append(
             f"(profiled first {len(selected_cols)} of {total_cols} columns)"
         )
+    clipped_text, clipped = ai_agent_tools._clip("\n".join(lines))  # pylint: disable=protected-access
     return {
         "ok": True,
-        "model_text": "\n".join(lines),
+        "model_text": clipped_text,
         "ui_summary": f"profiled {table_name} ({len(selected_cols)}/{total_cols} columns)",
         "stats": stats,
         "columns_profiled": len(selected_cols),
         "total_columns": total_cols,
-        "truncated": truncated,
+        "truncated": truncated or clipped,
         "elapsed_ms": int((time.time() - t0) * 1000),
     }
 
@@ -482,6 +645,7 @@ async def internal_profile_table(body: _ProfileTableBody, request: Request):
         payload = await asyncio.wait_for(asyncio.shield(task), timeout=_PROFILE_TIMEOUT_S)
     except asyncio.TimeoutError:
         ai_agent_tools.interrupt_run(entry.ctx.run_id)
+        task.add_done_callback(ai_agent_tools._swallow_task_result)  # pylint: disable=protected-access
         payload = {
             "ok": False,
             "model_text": f"error: profile_table exceeded {_PROFILE_TIMEOUT_S}s and was interrupted",
@@ -510,67 +674,8 @@ async def internal_profile_table(body: _ProfileTableBody, request: Request):
 
 
 def _validate_sql_sync(ctx: AgentRunCtx, sql: str) -> Dict[str, Any]:
-    """Run read-only guard, federated ATTACH, and EXPLAIN dry-run validation."""
-    t0 = time.time()
-    cleaned = sql.strip().rstrip(";")
-    if not cleaned:
-        return {
-            "ok": False,
-            "valid": False,
-            "error": "SQL statement is empty",
-            "tables": [],
-            "elapsed_ms": 0,
-        }
-    if not is_select_only(cleaned):
-        return {
-            "ok": False,
-            "valid": False,
-            "error": "Only a single read-only SELECT statement is allowed",
-            "tables": [],
-            "elapsed_ms": int((time.time() - t0) * 1000),
-        }
-    allowed, reason = ai_sql_guard.check_sql(
-        cleaned, ctx.authorized_aliases, ctx.scope_limits
-    )
-    if not allowed:
-        return {
-            "ok": False,
-            "valid": False,
-            "error": reason,
-            "tables": [],
-            "elapsed_ms": int((time.time() - t0) * 1000),
-        }
-
-    with with_duckdb_connection() as con:
-        attached: List[str] = []
-        try:
-            if ctx.attach_configs:
-                attached = attach_databases_on_connection(
-                    con, duckdb_attach_configs(ctx.attach_configs)
-                )
-            with structured_duckdb_errors(con):
-                ok, syntax_err = validate_query_syntax(cleaned, con=con)
-        finally:
-            if attached:
-                detach_databases_on_connection(con, attached)
-
-    if not ok:
-        return {
-            "ok": False,
-            "valid": False,
-            "error": duckdb_error_message(syntax_err)[:400],
-            "tables": [],
-            "elapsed_ms": int((time.time() - t0) * 1000),
-        }
-    tables = ai_sql_guard.extract_physical_tables(cleaned)
-    return {
-        "ok": True,
-        "valid": True,
-        "sql": cleaned,
-        "tables": tables,
-        "error": None,
-        "elapsed_ms": int((time.time() - t0) * 1000),
-    }
+    """Run read-only guard, federated ATTACH (incl. Doris), and EXPLAIN dry-run validation."""
+    return ai_agent_tools.validate_sql_sync(ctx, sql)
 
 
 @router.post("/api/ai/internal/tools/validate-sql")
@@ -610,6 +715,98 @@ async def internal_run_query(body: _RunQueryBody, request: Request):
     )
 
 
+@router.post("/api/ai/internal/tools/sql-tab-action")
+async def internal_sql_tab_action(body: _SqlTabActionBody, request: Request):
+    """Resolve SQL tab target, enforce server-side safety gate, and return sql_tab_action."""
+    entry, err = _authorize_internal_request(request, body.run_id)
+    if err is not None:
+        return err
+    args = ManageSqlTabArgs(
+        operation=body.operation,
+        tab_id=body.tab_id,
+        title=body.title,
+        sql=body.sql,
+        auto_execute=body.auto_execute,
+        summary=body.summary,
+    )
+    result = await asyncio.to_thread(
+        ai_agent_tools.execute_manage_sql_tab,
+        entry.ctx,
+        args,
+        action_id=body.action_id,
+    )
+    return create_success_response(
+        data=_tool_result_payload(result),
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.post("/api/ai/internal/tools/markdown-page-action")
+async def internal_markdown_page_action(body: _MarkdownPageActionBody, request: Request):
+    """Resolve Markdown page target, cap content size, and return markdown_page_action."""
+    entry, err = _authorize_internal_request(request, body.run_id)
+    if err is not None:
+        return err
+    args = WriteMarkdownPageArgs(
+        operation=body.operation,
+        tab_id=body.tab_id,
+        title=body.title,
+        content=body.content,
+        mode=body.mode,
+        summary=body.summary,
+    )
+    result = ai_agent_tools.execute_write_markdown_page(
+        entry.ctx,
+        args,
+        action_id=body.action_id,
+    )
+    return create_success_response(
+        data=_tool_result_payload(result),
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
+@router.post("/api/ai/internal/tools/prepare-save-table")
+async def internal_prepare_save_table(body: _PrepareSaveTableBody, request: Request):
+    """Validate SQL and register a pending save-table confirmation payload for the run."""
+    entry, err = _authorize_internal_request(request, body.run_id)
+    if err is not None:
+        return err
+    raw_name = body.table_name.strip()
+    safe_name = sanitize_identifier(raw_name, allow_leading_digit=False, prefix="t_")
+    if not safe_name or safe_name.lower().startswith("system_"):
+        return create_success_response(
+            data={
+                "ok": False,
+                "valid": False,
+                "error": "Invalid target table name",
+            },
+            message_code=MessageCode.OPERATION_SUCCESS,
+        )
+    check = await asyncio.to_thread(_validate_sql_sync, entry.ctx, body.sql)
+    if not check.get("valid"):
+        return create_success_response(
+            data={
+                "ok": False,
+                "valid": False,
+                "error": str(check.get("error") or "SQL validation failed"),
+            },
+            message_code=MessageCode.OPERATION_SUCCESS,
+        )
+    cleaned_sql = str(check.get("sql") or body.sql.strip().rstrip(";"))
+    register_pending_save_table(entry.ctx.run_id, raw_name, cleaned_sql)
+    return create_success_response(
+        data={
+            "ok": True,
+            "valid": True,
+            "table_name": raw_name,
+            "safe_table_name": safe_name,
+            "sql": cleaned_sql,
+        },
+        message_code=MessageCode.OPERATION_SUCCESS,
+    )
+
+
 def _save_table_sync(
     ctx: AgentRunCtx,
     sql: str,
@@ -625,9 +822,9 @@ def _save_table_sync(
         staging_name: Optional[str] = None
         try:
             if ctx.attach_configs:
-                attached = attach_databases_on_connection(
+                attached, _failed = ai_agent_tools.attach_configs_fault_tolerant(
                     con,
-                    duckdb_attach_configs(ctx.attach_configs),
+                    ctx.attach_configs,
                     deadline_monotonic=deadline_monotonic,
                     query_id=ctx.run_id,
                 )
@@ -729,7 +926,7 @@ async def internal_save_table(body: _SaveTableBody, request: Request):
         )
 
     if not consume_save_table_approval(
-        body.run_id, body.approval_token, raw_name, cleaned_sql
+        entry.ctx.run_id, body.approval_token, raw_name, cleaned_sql
     ):
         return error_json_response(
             403,

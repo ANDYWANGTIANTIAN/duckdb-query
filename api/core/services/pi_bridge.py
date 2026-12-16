@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _RUNS_ENGINE_COL_READY = False
 _UI_REQUEST_TIMEOUT_S = 300.0
+_RUN_TIMEOUT_S = 180.0
 _RPC_SHUTDOWN_WAIT_S = 3.0
 
 
@@ -161,16 +162,30 @@ class _ActiveRunState:
 class PiBridge:
     """Persistent manager for the Pi Agent RPC subprocess."""
 
-    def __init__(self, *, command_override: Optional[Sequence[str]] = None) -> None:
+    def __init__(
+        self,
+        *,
+        command_override: Optional[Sequence[str]] = None,
+        run_timeout_s: float = _RUN_TIMEOUT_S,
+    ) -> None:
         self._command_override = list(command_override) if command_override else None
+        self._run_timeout_s = max(1.0, float(run_timeout_s))
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._reader_task: Optional[asyncio.Task[None]] = None
         self._stderr_task: Optional[asyncio.Task[None]] = None
         self._start_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self._run_lock = asyncio.Lock()
         self._active_runs: Dict[str, _ActiveRunState] = {}
         self._current_run_id: Optional[str] = None
+        self._last_session_id: Optional[str] = None
+        self._server_port: Optional[int] = None
         self._pending_ui: Dict[str, _PendingUiRequest] = {}
+
+    def set_server_port(self, port: Optional[int]) -> None:
+        """Record the active HTTP server port as DUCKQUERY_PORT fallback when env is unset."""
+        if port and int(port) > 0:
+            self._server_port = int(port)
 
     def is_running(self) -> bool:
         """Return True if the managed Pi RPC subprocess is currently alive."""
@@ -208,8 +223,9 @@ class PiBridge:
         env = dict(os.environ)
         env["PI_OFFLINE"] = "1"
         env["DUCKQUERY_INTERNAL_TOKEN"] = ai_internal_tools.get_internal_token()
+        fallback_port = str(self._server_port) if self._server_port else "48001"
         env["DUCKQUERY_PORT"] = str(
-            os.getenv("DUCKQUERY_PORT") or os.getenv("PORT") or "48001"
+            os.getenv("DUCKQUERY_PORT") or os.getenv("PORT") or fallback_port
         )
         return env
 
@@ -232,6 +248,7 @@ class PiBridge:
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self._proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
+            self._last_session_id = None
             self._reader_task = asyncio.create_task(self._read_stdout_loop())
             self._stderr_task = asyncio.create_task(self._read_stderr_loop())
 
@@ -313,6 +330,35 @@ class PiBridge:
             return
         run_id = state.run_id
 
+        if msg_type == "response":
+            if msg.get("success") is False:
+                cmd_name = str(msg.get("command") or "")
+                if cmd_name == "new_session":
+                    logger.debug("Pi RPC new_session returned error: %s", msg.get("error"))
+                    return
+                err_msg = str(
+                    msg.get("error") or msg.get("message") or "Pi RPC command failed"
+                )[:300]
+                if not state.finished:
+                    state.finished = True
+                    await state.queue.put(
+                        {
+                            "event": "error",
+                            "run_id": run_id,
+                            "termination_reason": "provider_error",
+                            "message": err_msg,
+                        }
+                    )
+                    await state.queue.put(None)
+            return
+
+        if msg_type == "turn_end":
+            # In Pi RPC, turn_end fires after EVERY LLM turn (e.g. after tool calls,
+            # before the next model turn). Never terminate the run on turn_end.
+            state.steps += 1
+            state.ctx.llm_calls += 1
+            return
+
         if msg_type in ("text_delta", "message_update"):
             delta = self._extract_text_delta(msg)
             if delta:
@@ -359,7 +405,7 @@ class PiBridge:
         if msg_type in ("tool_execution_update", "tool_update"):
             tcid = str(msg.get("toolCallId") or msg.get("tool_call_id") or "")
             tool_name = str(msg.get("toolName") or msg.get("tool") or "tool")
-            summary = str(msg.get("summary") or msg.get("partialResult") or "")[:200]
+            summary = self._extract_tool_update_summary(msg)
             await state.queue.put(
                 {
                     "event": "tool_update",
@@ -389,6 +435,42 @@ class PiBridge:
             )
             return
 
+        if msg_type == "sql_tab_action":
+            safe = bool(msg.get("safe", False))
+            validated = bool(msg.get("validated", False))
+            await state.queue.put(
+                {
+                    "event": "sql_tab_action",
+                    "run_id": run_id,
+                    "action_id": str(msg.get("action_id") or uuid.uuid4().hex[:10]),
+                    "operation": str(msg.get("operation") or "create"),
+                    "tab_id": msg.get("tab_id"),
+                    "title": str(msg.get("title") or "AI SQL"),
+                    "sql": str(msg.get("sql") or ""),
+                    "summary": str(msg.get("summary") or ""),
+                    "validated": validated,
+                    "safe": safe,
+                    "auto_execute": bool(msg.get("auto_execute", False)) and safe and validated,
+                }
+            )
+            return
+
+        if msg_type == "markdown_page_action":
+            await state.queue.put(
+                {
+                    "event": "markdown_page_action",
+                    "run_id": run_id,
+                    "action_id": str(msg.get("action_id") or uuid.uuid4().hex[:10]),
+                    "operation": str(msg.get("operation") or "create"),
+                    "tab_id": msg.get("tab_id"),
+                    "title": str(msg.get("title") or "AI Report"),
+                    "content": str(msg.get("content") or ""),
+                    "mode": str(msg.get("mode") or "replace"),
+                    "summary": str(msg.get("summary") or ""),
+                }
+            )
+            return
+
         if msg_type == "chart_proposal":
             await state.queue.put(
                 {
@@ -404,7 +486,7 @@ class PiBridge:
             await self._handle_ui_request(state, msg)
             return
 
-        if msg_type in ("agent_end", "turn_end", "final", "answer"):
+        if msg_type in ("agent_end", "final", "answer"):
             await self._handle_run_complete(state, msg)
             return
 
@@ -421,6 +503,32 @@ class PiBridge:
                 }
             )
             await state.queue.put(None)
+
+    @staticmethod
+    def _extract_tool_update_summary(msg: Dict[str, Any]) -> str:
+        raw_summary = msg.get("summary")
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            return raw_summary.strip()[:200]
+        partial = msg.get("partialResult")
+        if isinstance(partial, str):
+            return partial.strip()[:200]
+        if isinstance(partial, dict):
+            if isinstance(partial.get("summary"), str) and partial["summary"].strip():
+                return partial["summary"].strip()[:200]
+            details = partial.get("details")
+            if isinstance(details, dict):
+                for key in ("summary", "ui_summary"):
+                    val = details.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()[:200]
+            content = partial.get("content")
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and isinstance(item.get("text"), str):
+                        text = item["text"].strip()
+                        if text:
+                            return text[:200]
+        return ""
 
     @staticmethod
     def _extract_text_delta(msg: Dict[str, Any]) -> str:
@@ -444,14 +552,14 @@ class PiBridge:
         run_id = state.run_id
         tcid = str(msg.get("toolCallId") or msg.get("tool_call_id") or "")
         tool_name = str(msg.get("toolName") or msg.get("tool") or "tool")
-        is_error = bool(msg.get("isError", False))
-        ok = bool(msg.get("ok", not is_error))
         result_obj = msg.get("result") if isinstance(msg.get("result"), dict) else {}
         details = (
             result_obj.get("details")
             if isinstance(result_obj.get("details"), dict)
             else {}
         )
+        is_error = bool(msg.get("isError", False) or result_obj.get("isError", False))
+        ok = False if is_error else bool(msg.get("ok", True))
         ui_summary = str(
             msg.get("ui_summary")
             or details.get("ui_summary")
@@ -469,8 +577,9 @@ class PiBridge:
                 "elapsed_ms": int(msg.get("elapsed_ms", details.get("elapsed_ms", 0)) or 0),
             }
         )
-        # Emit structured proposal events embedded in tool details
-        if details.get("event") == "sql_edit_proposal" and details.get("sql"):
+        # Emit structured proposal / workbench action events embedded in tool details
+        detail_event = details.get("event")
+        if detail_event == "sql_edit_proposal" and details.get("sql"):
             await state.queue.put(
                 {
                     "event": "sql_edit_proposal",
@@ -482,7 +591,39 @@ class PiBridge:
                     "validated": bool(details.get("validated", False)),
                 }
             )
-        elif details.get("event") == "chart_proposal" and details.get("spec"):
+        elif detail_event == "sql_tab_action":
+            safe = bool(details.get("safe", False))
+            validated = bool(details.get("validated", False))
+            await state.queue.put(
+                {
+                    "event": "sql_tab_action",
+                    "run_id": run_id,
+                    "action_id": str(details.get("action_id") or uuid.uuid4().hex[:10]),
+                    "operation": str(details.get("operation") or "create"),
+                    "tab_id": details.get("tab_id"),
+                    "title": str(details.get("title") or "AI SQL"),
+                    "sql": str(details.get("sql") or ""),
+                    "summary": str(details.get("summary") or ""),
+                    "validated": validated,
+                    "safe": safe,
+                    "auto_execute": bool(details.get("auto_execute", False)) and safe and validated,
+                }
+            )
+        elif detail_event == "markdown_page_action":
+            await state.queue.put(
+                {
+                    "event": "markdown_page_action",
+                    "run_id": run_id,
+                    "action_id": str(details.get("action_id") or uuid.uuid4().hex[:10]),
+                    "operation": str(details.get("operation") or "create"),
+                    "tab_id": details.get("tab_id"),
+                    "title": str(details.get("title") or "AI Report"),
+                    "content": str(details.get("content") or ""),
+                    "mode": str(details.get("mode") or "replace"),
+                    "summary": str(details.get("summary") or ""),
+                }
+            )
+        elif detail_event == "chart_proposal" and details.get("spec"):
             await state.queue.put(
                 {
                     "event": "chart_proposal",
@@ -500,7 +641,14 @@ class PiBridge:
         title = str(msg.get("title") or "Confirmation Required")
         message = str(msg.get("message") or "")
         options = msg.get("options") if isinstance(msg.get("options"), list) else None
-        payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
+        payload = dict(msg.get("payload")) if isinstance(msg.get("payload"), dict) else {}
+
+        # Real Pi ctx.ui.confirm(title, message) does not forward custom payload fields;
+        # enrich confirm requests with the backend-registered pending save-table metadata.
+        if method == "confirm" and payload.get("action") != "save_table":
+            pending_save = ai_internal_tools.peek_pending_save_table(state.run_id)
+            if pending_save:
+                payload = {**pending_save, **payload}
 
         loop = asyncio.get_running_loop()
         pending = _PendingUiRequest(
@@ -554,13 +702,15 @@ class PiBridge:
 
         # Mint one-time save-table approval token ONLY when user explicitly confirmed
         if confirmed is True and not cancelled:
-            payload = pending.payload or {}
+            payload = pending.payload or ai_internal_tools.peek_pending_save_table(run_id) or {}
             table_name = str(payload.get("table_name") or "").strip()
             sql = str(payload.get("sql") or "").strip()
             if payload.get("action") == "save_table" and table_name and sql:
                 rpc_reply["approval_token"] = ai_internal_tools.mint_save_table_approval(
                     run_id, table_name, sql
                 )
+        else:
+            ai_internal_tools.clear_pending_save_table(run_id)
 
         if not pending.future.done():
             pending.future.set_result(rpc_reply)
@@ -572,6 +722,35 @@ class PiBridge:
                 logger.warning("Failed to send extension_ui_response to Pi RPC: %s", exc)
                 return False
         return True
+
+    @staticmethod
+    def _extract_agent_end_assistant_info(
+        msg: Dict[str, Any],
+    ) -> tuple[str, Optional[str]]:
+        """Extract fallback assistant text and optional provider error from agent_end.messages."""
+        raw_messages = msg.get("messages")
+        if not isinstance(raw_messages, list):
+            return "", None
+        for entry in reversed(raw_messages):
+            if not isinstance(entry, dict) or entry.get("role") != "assistant":
+                continue
+            stop_reason = str(entry.get("stopReason") or "").strip().lower()
+            err_msg = str(entry.get("errorMessage") or "").strip()
+            text_parts: List[str] = []
+            raw_content = entry.get("content")
+            if isinstance(raw_content, str):
+                text_parts.append(raw_content)
+            elif isinstance(raw_content, list):
+                for block in raw_content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        text_val = block.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            text_parts.append(text_val)
+            extracted = "".join(text_parts).strip()
+            if stop_reason == "error" or (err_msg and not extracted):
+                return extracted, (err_msg or "Pi agent stopped with error")
+            return extracted, None
+        return "", None
 
     async def _handle_run_complete(
         self, state: _ActiveRunState, msg: Dict[str, Any]
@@ -587,6 +766,21 @@ class PiBridge:
         )
         if not content and isinstance(msg.get("result"), dict):
             content = str(msg["result"].get("content") or "")
+
+        fallback_text, assistant_error = self._extract_agent_end_assistant_info(msg)
+        if assistant_error and not content:
+            await state.queue.put(
+                {
+                    "event": "error",
+                    "run_id": state.run_id,
+                    "termination_reason": "provider_error",
+                    "message": assistant_error[:300],
+                }
+            )
+            await state.queue.put(None)
+            return
+        if not content and fallback_text:
+            content = fallback_text
 
         # Authoritative grounding from executed_queries recorded by internal run-query
         executed_list = list(state.ctx.executed_queries.values())
@@ -618,7 +812,7 @@ class PiBridge:
     async def abort_run(self, run_id: str) -> None:
         """Abort an active Pi run and interrupt any in-flight DuckDB/federated query."""
         ai_agent_tools.interrupt_run(run_id)
-        if self.is_running():
+        if self.is_running() and self._current_run_id == run_id:
             try:
                 await self._send_json_line({"type": "abort", "run_id": run_id})
             except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
@@ -630,12 +824,40 @@ class PiBridge:
         inp: Dict[str, Any],
         context: Dict[str, Any],
         messages: Optional[List[Dict[str, str]]],
+        ctx: Optional[AgentRunCtx] = None,
     ) -> str:
-        """Compose the user prompt including workbench selection/execution/skill context."""
+        """Compose the user prompt including catalog, open tabs, referenced tables, selection, and skill."""
         parts: List[str] = []
         skill = str(context.get("skill") or "").strip()
         if skill:
             parts.append(f"/skill:{skill}")
+
+        # Inject compact catalog, attached aliases/tables, [Open Workbench Tabs], [User-Referenced Tables]
+        if ctx is not None:
+            try:
+                from core.services import (  # pylint: disable=import-outside-toplevel
+                    ai_profiles,
+                )
+
+                workspace_ctx = ai_profiles.build_data_qa_context_text(context, ctx)
+                if workspace_ctx:
+                    parts.append(workspace_ctx)
+            except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+                logger.warning("PiBridge failed to build workspace context: %s", exc)
+        else:
+            from core.services import ai_context  # pylint: disable=import-outside-toplevel
+
+            ref_block = ai_context.format_referenced_tables_text(
+                context.get("referenced_tables")
+            )
+            if ref_block:
+                parts.append(ref_block)
+            tabs_block = ai_context.format_workbench_tabs_text(
+                context.get("workbench_tabs"),
+                active_tab_id=context.get("active_tab_id"),
+            )
+            if tabs_block:
+                parts.append(tabs_block)
 
         selection = context.get("selection")
         if isinstance(selection, dict) and selection.get("sql"):
@@ -643,7 +865,7 @@ class PiBridge:
                 f"[Selected SQL (lines {selection.get('start_line')}-{selection.get('end_line')})]\n"
                 f"```sql\n{selection['sql']}\n```"
             )
-        elif context.get("current_sql"):
+        elif ctx is None and context.get("current_sql"):
             parts.append(f"[Current Editor SQL]\n```sql\n{context['current_sql']}\n```")
 
         last_exec = context.get("last_execution")
@@ -656,8 +878,20 @@ class PiBridge:
                 summary += f"\nRows: {last_exec['row_count']}"
             parts.append(summary)
 
+        user_request = self._extract_user_request_text(mode, inp, messages)
+        if user_request:
+            parts.append(user_request)
+
+        return "\n\n".join(p for p in parts if p)
+
+    @staticmethod
+    def _extract_user_request_text(
+        mode: str,
+        inp: Dict[str, Any],
+        messages: Optional[List[Dict[str, str]]],
+    ) -> str:
         if mode == "data_qa" and messages:
-            latest = next(
+            return next(
                 (
                     str(m.get("content") or "").strip()
                     for m in reversed(messages)
@@ -665,21 +899,16 @@ class PiBridge:
                 ),
                 "",
             )
-            if latest:
-                parts.append(latest)
-        elif mode == "generate_sql":
-            parts.append(f"Generate a DuckDB SELECT SQL query for: {inp.get('question', '')}")
-        elif mode == "repair_sql":
-            parts.append(
+        if mode == "generate_sql":
+            return f"Generate a DuckDB SELECT SQL query for: {inp.get('question', '')}"
+        if mode == "repair_sql":
+            return (
                 f"Repair this DuckDB SQL:\n```sql\n{inp.get('sql', '')}\n```\n"
                 f"Error: {inp.get('error', '')}"
             )
-        elif mode == "explain_sql":
-            parts.append(f"Explain this DuckDB SQL:\n```sql\n{inp.get('sql', '')}\n```")
-        else:
-            parts.append(json.dumps(inp, ensure_ascii=False))
-
-        return "\n\n".join(p for p in parts if p)
+        if mode == "explain_sql":
+            return f"Explain this DuckDB SQL:\n```sql\n{inp.get('sql', '')}\n```"
+        return json.dumps(inp, ensure_ascii=False)
 
     async def stream_run(
         self,
@@ -690,8 +919,11 @@ class PiBridge:
         context: Dict[str, Any],
         messages: Optional[List[Dict[str, str]]] = None,
         max_sql_calls: int = 12,
+        server_port: Optional[int] = None,
     ) -> AsyncIterator[Dict[str, Any]]:
         """Execute one agent turn via the persistent Pi RPC subprocess and yield SSE events."""
+        if server_port:
+            self.set_server_port(server_port)
         start = time.monotonic()
         session_id = ctx.session_id or f"pi_{uuid.uuid4().hex[:12]}"
         ctx.session_id = session_id
@@ -701,13 +933,10 @@ class PiBridge:
             ctx=ctx,
             queue=asyncio.Queue(),
         )
-        ai_internal_tools.register_active_run(ctx, max_sql_calls=max_sql_calls)
-        self._active_runs[ctx.run_id] = state
-        self._current_run_id = ctx.run_id
-
         termination = "internal_error"
         final_answer: Optional[Dict[str, Any]] = None
-        prompt_text = self._build_prompt_message(mode, inp, context, messages)
+        user_history_text = self._extract_user_request_text(mode, inp, messages)
+        prompt_text = user_history_text
 
         yield {
             "event": "run_started",
@@ -717,79 +946,119 @@ class PiBridge:
             "limits": {
                 "steps": 12,
                 "sql_calls": max_sql_calls,
-                "seconds": 180,
+                "seconds": int(self._run_timeout_s),
                 "llm_calls": 16,
             },
         }
 
-        try:
-            await self.ensure_started()
-            await self._send_json_line(
-                {
-                    "type": "prompt",
-                    "id": ctx.run_id,
-                    "run_id": ctx.run_id,
-                    "session_id": session_id,
-                    "mode": mode,
-                    "locale": ctx.locale,
-                    "message": prompt_text,
-                    "context": {
-                        "run_id": ctx.run_id,
-                        "tables": context.get("tables") or [],
-                        "authorized_aliases": ctx.authorized_aliases,
-                        "current_sql": context.get("current_sql") or "",
-                        "selection": context.get("selection"),
-                        "last_execution": context.get("last_execution"),
-                        "skill": context.get("skill"),
-                    },
-                }
-            )
+        async with self._run_lock:
+            ai_internal_tools.register_active_run(ctx, max_sql_calls=max_sql_calls)
+            ai_internal_tools.set_current_pi_run_id(ctx.run_id)
+            self._active_runs[ctx.run_id] = state
+            self._current_run_id = ctx.run_id
 
-            while True:
-                ev = await state.queue.get()
-                if ev is None:
-                    break
-                if ev.get("event") == "answer":
-                    termination = str(ev.get("termination_reason") or "completed")
-                    final_answer = ev.get("result")
-                elif ev.get("event") == "error":
-                    termination = str(ev.get("termination_reason") or "provider_error")
-                yield ev
-        except asyncio.CancelledError:
-            termination = "cancelled"
-            await self.abort_run(ctx.run_id)
-            raise
-        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
-            logger.error("PiBridge run %s failed: %s", ctx.run_id, exc, exc_info=True)
-            termination = "internal_error"
-            yield {
-                "event": "error",
-                "run_id": ctx.run_id,
-                "termination_reason": "internal_error",
-                "message": str(exc)[:300],
-            }
-        finally:
-            self._active_runs.pop(ctx.run_id, None)
-            if self._current_run_id == ctx.run_id:
-                self._current_run_id = None
-            ai_internal_tools.unregister_active_run(ctx.run_id)
-            elapsed_ms = int((time.monotonic() - start) * 1000)
-            _record_pi_run(
-                ctx,
-                mode=mode,
-                steps=max(state.steps, 1),
-                tool_calls=state.tool_calls,
-                termination=termination,
-                elapsed_ms=elapsed_ms,
-            )
-            if final_answer is not None and mode == "data_qa":
-                _append_session_turn(
-                    session_id,
-                    user_text=prompt_text,
-                    assistant_text=str(final_answer.get("content") or ""),
-                    sql=final_answer.get("sql"),
-                    evidence=final_answer.get("evidence") or [],
+            try:
+                prompt_text = await asyncio.to_thread(
+                    self._build_prompt_message, mode, inp, context, messages, ctx
                 )
+                await self.ensure_started()
+                if self._last_session_id != session_id:
+                    await self._send_json_line({"type": "new_session"})
+                    self._last_session_id = session_id
+
+                await self._send_json_line(
+                    {
+                        "type": "prompt",
+                        "id": ctx.run_id,
+                        "run_id": ctx.run_id,
+                        "session_id": session_id,
+                        "mode": mode,
+                        "locale": ctx.locale,
+                        "message": prompt_text,
+                        "context": {
+                            "run_id": ctx.run_id,
+                            "tables": context.get("tables") or [],
+                            "authorized_aliases": ctx.authorized_aliases,
+                            "current_sql": context.get("current_sql") or "",
+                            "selection": context.get("selection"),
+                            "last_execution": context.get("last_execution"),
+                            "skill": context.get("skill"),
+                            "workbench_tabs": ctx.workbench_tabs,
+                            "active_tab_id": ctx.active_tab_id,
+                            "referenced_tables": ctx.referenced_tables,
+                        },
+                    }
+                )
+
+                deadline = time.monotonic() + self._run_timeout_s
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        termination = "budget_time"
+                        await self.abort_run(ctx.run_id)
+                        yield {
+                            "event": "error",
+                            "run_id": ctx.run_id,
+                            "termination_reason": "budget_time",
+                            "message": f"Pi agent run exceeded {int(self._run_timeout_s)}s time budget",
+                        }
+                        break
+                    try:
+                        ev = await asyncio.wait_for(state.queue.get(), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        termination = "budget_time"
+                        await self.abort_run(ctx.run_id)
+                        yield {
+                            "event": "error",
+                            "run_id": ctx.run_id,
+                            "termination_reason": "budget_time",
+                            "message": f"Pi agent run exceeded {int(self._run_timeout_s)}s time budget",
+                        }
+                        break
+                    if ev is None:
+                        break
+                    if ev.get("event") == "answer":
+                        termination = str(ev.get("termination_reason") or "completed")
+                        final_answer = ev.get("result")
+                    elif ev.get("event") == "error":
+                        termination = str(ev.get("termination_reason") or "provider_error")
+                    yield ev
+            except asyncio.CancelledError:
+                termination = "cancelled"
+                await self.abort_run(ctx.run_id)
+                raise
+            except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+                logger.error("PiBridge run %s failed: %s", ctx.run_id, exc, exc_info=True)
+                termination = "internal_error"
+                yield {
+                    "event": "error",
+                    "run_id": ctx.run_id,
+                    "termination_reason": "internal_error",
+                    "message": str(exc)[:300],
+                }
+            finally:
+                self._active_runs.pop(ctx.run_id, None)
+                if self._current_run_id == ctx.run_id:
+                    self._current_run_id = None
+                ai_internal_tools.clear_current_pi_run_id(ctx.run_id)
+                ai_internal_tools.unregister_active_run(ctx.run_id)
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                _record_pi_run(
+                    ctx,
+                    mode=mode,
+                    steps=max(state.steps, 1),
+                    tool_calls=state.tool_calls,
+                    termination=termination,
+                    elapsed_ms=elapsed_ms,
+                )
+                if final_answer is not None and mode == "data_qa":
+                    _append_session_turn(
+                        session_id,
+                        user_text=user_history_text or prompt_text,
+                        assistant_text=str(final_answer.get("content") or ""),
+                        sql=final_answer.get("sql"),
+                        evidence=final_answer.get("evidence") or [],
+                    )
 
         yield {
             "event": "done",

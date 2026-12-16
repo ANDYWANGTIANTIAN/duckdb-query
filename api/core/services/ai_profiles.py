@@ -17,12 +17,7 @@ from typing_extensions import Annotated
 
 from pydantic import BaseModel, Field, StringConstraints, field_validator
 
-from core.database.duckdb_engine import validate_query_syntax, with_duckdb_connection
-from core.database.federated_attach import (
-    attach_databases_on_connection,
-    detach_databases_on_connection,
-)
-from core.services import ai_agent_tools, ai_context, ai_sql_guard
+from core.services import ai_agent_tools, ai_context
 from core.services.ai_agent_tools import AgentRunCtx
 from core.services.ai_sql_validation import is_select_only
 
@@ -130,24 +125,11 @@ class ChartSpec(BaseModel):
 # ============ EXPLAIN 最终校验(generate_sql / repair_sql;仅规划不执行) ============
 
 def _explain_validate_sql(sql: str, ctx: AgentRunCtx) -> Tuple[bool, str]:
-    """授权闸 + EXPLAIN 干跑;不执行数据查询。失败返回 (False, 错误) 作 observation。"""
-    if not sql or not is_select_only(sql):
-        return False, "only a single read-only SELECT is allowed"
-    allowed, reason = ai_sql_guard.check_sql(sql, ctx.authorized_aliases)
-    if not allowed:
-        return False, reason
-    try:
-        with with_duckdb_connection() as con:
-            attached: list[str] = []
-            try:
-                if ctx.attach_configs:
-                    attached = attach_databases_on_connection(con, ctx.attach_configs)
-                return validate_query_syntax(sql, con=con)
-            finally:
-                if attached:
-                    detach_databases_on_connection(con, attached)
-    except Exception as exc:  # noqa: BLE001
-        return False, f"validation error: {str(exc)[:200]}"
+    """授权闸 + EXPLAIN 干跑(含 Doris 与容错挂载);不执行数据查询。"""
+    res = ai_agent_tools.validate_sql_sync(ctx, sql)
+    if res.get("valid"):
+        return True, "ok"
+    return False, str(res.get("error") or "validation error")[:300]
 
 
 def _generate_final_validator(result: Dict[str, Any], ctx: AgentRunCtx,
@@ -260,7 +242,11 @@ def _attached_catalog_text(run_ctx: AgentRunCtx) -> str:
             "names; use describe_tables for their columns]\n" + "\n".join(blocks))
 
 
-def _ctx_data_qa(inp: Dict[str, Any], context: Dict[str, Any], run_ctx: AgentRunCtx) -> str:
+def build_data_qa_context_text(context: Dict[str, Any], run_ctx: AgentRunCtx) -> str:
+    """Build deterministic catalog, attached aliases, referenced tables, and open tabs context.
+
+    Shared by both builtin `_ctx_data_qa` and Pi `PiBridge._build_prompt_message`.
+    """
     limits = run_ctx.scope_limits
     local_scope = None if limits is None else limits.local_tables
     catalog = ai_context.build_catalog_text(
@@ -283,11 +269,34 @@ def _ctx_data_qa(inp: Dict[str, Any], context: Dict[str, Any], run_ctx: AgentRun
             "outside it are REFUSED by the query guard — never try them; if the question "
             "needs one, use the refuse action and name the table so the user can add it."
         )
-    tables = context.get("tables") or []
-    if tables:
-        detail = ai_context.build_schema_text(tables, context.get("attach_databases"))
+    referenced = run_ctx.referenced_tables or context.get("referenced_tables") or []
+    ref_block = ai_context.format_referenced_tables_text(referenced)
+    if ref_block:
+        parts.append(ref_block)
+
+    # Merge explicit context.tables and referenced_tables (focus hints only, never a scope restriction)
+    merged_tables: List[str] = []
+    seen_tables: set[str] = set()
+    for t in (context.get("tables") or []):
+        ts = str(t or "").strip()
+        if ts and ts.lower() not in seen_tables:
+            seen_tables.add(ts.lower())
+            merged_tables.append(ts)
+    for item in referenced:
+        if isinstance(item, dict):
+            ref = str(item.get("ref") or "").strip()
+            if ref and ref.lower() not in seen_tables:
+                seen_tables.add(ref.lower())
+                merged_tables.append(ref)
+
+    if merged_tables:
+        detail = ai_context.build_schema_text(
+            merged_tables,
+            context.get("attach_databases"),
+            attach_configs=run_ctx.attach_configs,
+        )
         if detail:
-            parts.append(f"[Selected tables (detailed, with samples)]\n{detail}")
+            parts.append(f"[Selected / Referenced tables (detailed, with samples)]\n{detail}")
     parts.append(
         "[Attached aliases authorized this conversation] "
         + (", ".join(run_ctx.authorized_aliases) if run_ctx.authorized_aliases else "(none)")
@@ -301,10 +310,21 @@ def _ctx_data_qa(inp: Dict[str, Any], context: Dict[str, Any], run_ctx: AgentRun
             "[Unavailable connections — excluded this run, DO NOT query them; tell the user "
             f"they were skipped] {listed}"
         )
+    tabs_block = ai_context.format_workbench_tabs_text(
+        run_ctx.workbench_tabs or context.get("workbench_tabs"),
+        active_tab_id=run_ctx.active_tab_id or context.get("active_tab_id"),
+    )
+    if tabs_block:
+        parts.append(tabs_block)
     cur = (context.get("current_sql") or "").strip()[:4000]
     if cur:
         parts.append(f"[Current SQL in the user's workbench]\n```sql\n{cur}\n```")
     return "\n\n".join(parts)
+
+
+def _ctx_data_qa(inp: Dict[str, Any], context: Dict[str, Any], run_ctx: AgentRunCtx) -> str:
+    del inp
+    return build_data_qa_context_text(context, run_ctx)
 
 
 _DIALECT_NOTE = (
@@ -407,19 +427,25 @@ class AgentProfile:
 _DATA_QA_PROMPT = """You are the data agent inside DuckQuery, a federated SQL workbench
 (DuckDB with ATTACH to MySQL/PostgreSQL/SQLite/DuckDB). Answer the user's
 question by exploring with tools, then answer grounded in what you observed.
+You can ALSO directly create, edit, and execute SQL editor tabs (`manage_sql_tab`)
+and create or update Markdown report/note pages (`write_markdown_page`) in the workbench.
 
 # Protocol
 Reply with STRICT JSON only — exactly one object, one action per turn:
   {{"action":"search_tables","args":{{"query":"orders"}}}}
   {{"action":"describe_tables","args":{{"tables":["t","sales.public.orders"]}}}}
   {{"action":"inspect_table","args":{{"table":"t"}}}}
+  {{"action":"validate_sql","args":{{"sql":"SELECT ..."}}}}
   {{"action":"run_query","args":{{"sql":"SELECT ..."}}}}
+  {{"action":"manage_sql_tab","args":{{"operation":"create|update|execute","tab_id":"...","title":"SQL 1","sql":"SELECT ...","auto_execute":true,"summary":"..."}}}}
+  {{"action":"write_markdown_page","args":{{"operation":"create|update","tab_id":"...","title":"Audit Report","content":"# ...","mode":"replace|append","summary":"..."}}}}
   {{"action":"final","result":{{"content":"...","query_id":"t1"}}}}
   {{"action":"answer","result":{{"content":"..."}}}}
   {{"action":"refuse","result":{{"content":"...","missing_tables":["exact_catalog_name"]}}}}
 Use `final` ONLY to answer WITH data and bind result.query_id to the successful run_query
 observation that supports the answer. The runtime supplies sql and evidence; never invent them.
-Use `answer` for explanations or ordinary replies that genuinely need no data query.
+Use `answer` for explanations, ordinary replies, or pure workbench-editing / SQL-drafting /
+Markdown-template actions that genuinely report no queried table numbers.
 Use `refuse` only to decline a write/file/unauthorized request or a missing scope.
 Set result.missing_tables only when refusing because required tables are outside the
 selected scope. Use their exact catalog names; otherwise return an empty list.
@@ -433,7 +459,7 @@ chat ("按城市拆分呢?", "哪个最高?", "那退款呢?"). Such follow-ups 
 reply with the JSON envelope and run a fresh query to ground them — never answer in plain
 prose, and never reuse numbers from an earlier turn without re-querying.
 
-# Tools (read-only; results may be truncated — aggregate, don't scroll)
+# Tools (read-only queries & workbench tab actions; results may be truncated — aggregate, don't scroll)
 {tools}
 
 # Hard rules
@@ -445,14 +471,22 @@ prose, and never reuse numbers from an earlier turn without re-querying.
 - Need columns for several tables? Use ONE describe_tables call with all of them —
   it reads metadata only and costs no query budget. inspect_table is for a single local
   table when you also want sample values.
+- Workbench SQL Tabs: You CAN directly create, edit, and execute SQL tabs via `manage_sql_tab`.
+  Inspect `[Open Workbench Tabs]` to target an existing tab by `tab_id` or `title` (e.g. "SQL 1").
+  Set `auto_execute: true` (or `operation: "execute"`) when the user asks to run the SQL;
+  the server automatically validates read-only safety & EXPLAIN before allowing execution.
+- Workbench Markdown Pages: You CAN create or update Markdown pages via `write_markdown_page`
+  (`mode: "replace"` or `"append"`). If the Markdown report contains numeric facts from tables,
+  run `run_query` first and finish with `final` referencing that `query_id`; if it is a pure
+  template/guide without queried figures, finish with `answer`.
 - Never guess literal WHERE values — verify via inspect_table or a DISTINCT query.
 - Never infer a table's purpose, columns, or contents from its name. Use describe_tables;
   if the table is outside scope, say that you cannot inspect it and list its exact catalog
   name in refuse.result.missing_tables instead of guessing.
 - Only local tables and the listed attached aliases are queryable; files, URLs and
   system tables are rejected by the runtime.
-- Writes are impossible. If the user asks to modify data (INSERT/UPDATE/DELETE/DROP) or
-  read a file, use `refuse` and explain in result.content; never claim it succeeded.
+- Database writes are impossible. If the user asks to modify database data (INSERT/UPDATE/DELETE/DROP)
+  or read a local file, use `refuse` and explain in result.content; never claim it succeeded.
 - A data `final` must reference a successful run_query that reads at least one real table.
   Constant or metadata-only probes such as SELECT 1 and SELECT CURRENT_DATE are not data
   evidence. Never run a dummy query merely to satisfy grounding.
@@ -464,9 +498,10 @@ prose, and never reuse numbers from an earlier turn without re-querying.
   and do not restate figures from earlier turns — re-query instead.
 - Row counts shown in the catalog blocks are ESTIMATES for orientation only; never report
   them as an answer. Any "how many" question needs a run_query COUNT.
-- Explanations and descriptive questions that do not need table data should use `answer`
-  without running a query. Never use `answer` for counts, totals, rankings, or filtered facts.
-- Prose in {lang}. result.sql is inserted into the editor, never auto-executed.
+- Explanations, pure workbench tab edits/templates, and descriptive questions that do not
+  report queried table figures should use `answer` without running a dummy query. Never use
+  `answer` for counts, totals, rankings, or filtered facts.
+- Prose in {lang}.
 
 # Workspace context
 {context}"""
@@ -540,10 +575,18 @@ def _chart_fallback(_inp: Dict[str, Any]) -> Optional[dict]:
 PROFILES: Dict[str, AgentProfile] = {
     "data_qa": AgentProfile(
         mode="data_qa", model_feature="data_qa", system_prompt=_DATA_QA_PROMPT,
-        allowed_tools=("search_tables", "inspect_table", "describe_tables", "run_query"),
+        allowed_tools=(
+            "search_tables",
+            "inspect_table",
+            "describe_tables",
+            "validate_sql",
+            "run_query",
+            "manage_sql_tab",
+            "write_markdown_page",
+        ),
         input_model=DataQaInput, output_model=DataQaResult, output_error_policy="typed_error",
         build_context=_ctx_data_qa, build_user_message=_um_data_qa,
-        max_steps=6, max_sql_calls=3, finalize=_finalize_data_qa, allow_session=True,
+        max_steps=10, max_sql_calls=6, finalize=_finalize_data_qa, allow_session=True,
         final_validator=_data_qa_final_validator, validation_failed_reason="ungrounded_final",
         terminal_actions=("final", "answer", "refuse"),
     ),

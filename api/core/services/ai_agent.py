@@ -382,6 +382,8 @@ async def run_agent(
             yield {"event": "tool_completed", "run_id": ctx.run_id, "tool_call_id": tcid,
                    "tool": tool.name, "ok": result.ok, "ui_summary": result.ui_summary,
                    "truncated": result.truncated, "elapsed_ms": result.elapsed_ms}
+            for side_ev in result.side_effect_events:
+                yield side_ev
             conversation.append({"role": "assistant", "content": raw or ""})
             conversation.append({"role": "user", "content": _obs(
                 {"tool_call_id": tcid, "result": result.model_text},

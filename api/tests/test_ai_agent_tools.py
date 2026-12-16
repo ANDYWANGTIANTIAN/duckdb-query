@@ -401,3 +401,159 @@ def test_out_of_scope_candidates_matches_complete_structured_names_only():
     finally:
         with with_duckdb_connection() as con:
             con.execute("DROP TABLE sq")
+
+
+def test_inspect_and_describe_allow_local_qualifiers_and_block_system(ctx, table):
+    res_main = ai_agent_tools._inspect_table(ctx, InspectTableArgs(table=f"main.{table}"))
+    assert res_main.ok
+    assert "status VARCHAR" in res_main.model_text
+    assert "sample rows:" in res_main.model_text
+
+    res_desc = ai_agent_tools._describe_tables(
+        ctx, DescribeTablesArgs(tables=[f"main.{table}", "system_agent_runs"])
+    )
+    assert res_desc.ok
+    assert f"main.{table}(" in res_desc.model_text
+    assert "system table is not allowed" in res_desc.model_text
+
+    res_sys = ai_agent_tools._inspect_table(ctx, InspectTableArgs(table="system_agent_runs"))
+    assert res_sys.ok is False
+    assert "system table is not allowed" in res_sys.model_text
+
+
+def test_search_tables_includes_duckdb_views_and_handles_errors(ctx, table, monkeypatch):
+    view_name = f"v_agent_view_{uuid.uuid4().hex[:8]}"
+    with with_duckdb_connection() as con:
+        con.execute(f"CREATE VIEW {view_name} AS SELECT id, status FROM {table}")
+    try:
+        res = ai_agent_tools._search_tables(ctx, SearchTablesArgs(query=view_name))
+        assert res.ok
+        assert view_name in res.model_text
+        assert "(view" in res.model_text
+    finally:
+        with with_duckdb_connection() as con:
+            con.execute(f"DROP VIEW IF EXISTS {view_name}")
+
+    # Catalog error returns clean ToolResult(ok=False) instead of crashing
+    def _boom():
+        raise RuntimeError("duckdb unavailable")
+
+    monkeypatch.setattr(ai_agent_tools, "with_duckdb_connection", _boom)
+    err_res = ai_agent_tools._search_tables(ctx, SearchTablesArgs(query=""))
+    assert err_res.ok is False
+    assert "duckdb unavailable" in err_res.model_text
+
+
+def test_validate_sql_builtin_handles_valid_syntax_error_and_broken_attach(ctx, table):
+    registry = ai_agent_tools.build_registry()
+    assert "validate_sql" in registry
+
+    ok_res = registry["validate_sql"].handler(
+        ctx, ai_agent_tools.ValidateSqlArgs(sql=f"SELECT count(*) FROM {table}")
+    )
+    assert ok_res.ok is True
+    assert ok_res.data["valid"] is True
+
+    # Attach error on unrelated dead external DB must not crash validation of local table
+    ctx.attach_configs = [("dead_ext", {"type": "sqlite", "path": "/nonexistent/nope.sqlite"})]
+    ctx.authorized_aliases = ["dead_ext"]
+    still_ok = registry["validate_sql"].handler(
+        ctx, ai_agent_tools.ValidateSqlArgs(sql=f"SELECT count(*) FROM {table}")
+    )
+    assert still_ok.ok is True
+
+    bad_res = registry["validate_sql"].handler(
+        ctx, ai_agent_tools.ValidateSqlArgs(sql="SELECT * FROM no_such_table_xyz_99")
+    )
+    assert bad_res.ok is False
+    assert bad_res.data["valid"] is False
+    assert bad_res.data["error"]
+
+
+def test_manage_sql_tab_title_matching_and_server_safety_gate(ctx, table):
+    ctx.workbench_tabs = [
+        {
+            "id": "sql-tab-1",
+            "title": "SQL 1",
+            "kind": "sql",
+            "active": True,
+            "content": f"SELECT count(*) AS cnt FROM {table}",
+        }
+    ]
+    ctx.active_tab_id = "sql-tab-1"
+
+    # Fuzzy title match "SQL1" -> "SQL 1" and execute using tab content when sql omitted
+    exec_res = ai_agent_tools.execute_manage_sql_tab(
+        ctx,
+        ai_agent_tools.ManageSqlTabArgs(operation="execute", title="SQL1"),
+    )
+    assert exec_res.ok is True
+    assert len(exec_res.side_effect_events) == 1
+    ev = exec_res.side_effect_events[0]
+    assert ev["event"] == "sql_tab_action"
+    assert ev["tab_id"] == "sql-tab-1"
+    assert ev["title"] == "SQL 1"
+    assert ev["safe"] is True
+    assert ev["validated"] is True
+    assert ev["auto_execute"] is True
+
+    # Safety gate MUST force auto_execute=False on DDL
+    ddl_res = ai_agent_tools.execute_manage_sql_tab(
+        ctx,
+        ai_agent_tools.ManageSqlTabArgs(
+            operation="update",
+            title="SQL1",
+            sql=f"DROP TABLE {table}",
+            auto_execute=True,
+        ),
+    )
+    ddl_ev = ddl_res.side_effect_events[0]
+    assert ddl_ev["safe"] is False
+    assert ddl_ev["validated"] is False
+    assert ddl_ev["auto_execute"] is False
+
+    # Safety gate MUST force auto_execute=False on unvalidated SELECT
+    bad_exec = ai_agent_tools.execute_manage_sql_tab(
+        ctx,
+        ai_agent_tools.ManageSqlTabArgs(
+            operation="execute",
+            title="SQL1",
+            sql="SELECT * FROM nonexistent_table_safety_gate",
+            auto_execute=True,
+        ),
+    )
+    assert bad_exec.ok is False
+    bad_ev = bad_exec.side_effect_events[0]
+    assert bad_ev["safe"] is True
+    assert bad_ev["validated"] is False
+    assert bad_ev["auto_execute"] is False
+
+
+def test_write_markdown_page_create_update_and_size_cap(ctx):
+    ctx.workbench_tabs = [
+        {"id": "md-1", "title": "Audit Summary", "kind": "markdown", "active": False, "content": "# Old"}
+    ]
+    upd = ai_agent_tools.execute_write_markdown_page(
+        ctx,
+        ai_agent_tools.WriteMarkdownPageArgs(
+            operation="update",
+            title="auditsummary",
+            content="## New Finding",
+            mode="append",
+        ),
+    )
+    assert upd.ok is True
+    ev = upd.side_effect_events[0]
+    assert ev["event"] == "markdown_page_action"
+    assert ev["operation"] == "update"
+    assert ev["tab_id"] == "md-1"
+    assert ev["mode"] == "append"
+
+    huge = "a" * (210 * 1024)
+    capped = ai_agent_tools.execute_write_markdown_page(
+        ctx,
+        ai_agent_tools.WriteMarkdownPageArgs(operation="create", title="Big", content=huge),
+    )
+    assert capped.ok is True
+    assert capped.truncated is True
+    assert len(capped.side_effect_events[0]["content"].encode("utf-8")) <= (200 * 1024 + 64)

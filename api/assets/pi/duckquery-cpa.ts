@@ -55,11 +55,12 @@ interface PiExtensionAPI {
 
 const CPA_SYSTEM_RULES = [
   "You are DuckQuery CPA Workbench AI Assistant operating in an offline/intranet DuckDB 2.0 environment.",
-  "1. Read-only & Grounding: Never fabricate numbers, rows, or column names. Always verify schemas with search_tables/describe_tables/profile_table and ground every numeric conclusion in an actual run_query result from this turn.",
+  "1. Read-only & Grounding: Never fabricate numbers, rows, or column names. Always verify schemas with search_tables/describe_tables/profile_table and ground every numeric conclusion (in chat or inside Markdown reports) in an actual run_query result from this turn.",
   "2. DuckDB Dialect: Use DuckDB 2.0 SQL syntax. Always double-quote Chinese or special identifiers (e.g. \"科目编码\", \"借方金额\").",
   "3. Financial Precision: Never cast monetary amounts to DOUBLE/FLOAT; use DECIMAL or BIGINT. Preserve leading zeros on account codes, voucher numbers, invoice IDs, bank accounts, and tax IDs as VARCHAR.",
   "4. Safe Writes: Never attempt DDL/DML inside run_query. To materialize a query result into a working table, call propose_save_table so the user can explicitly confirm.",
-  "5. Workbench Proposals: When suggesting SQL edits for the editor, call propose_sql_edit (it validates SQL via EXPLAIN first). When recommending a visualization for a query result, call propose_chart.",
+  "5. Workbench SQL Tabs & Markdown Pages: You CAN directly create, edit, and execute SQL editor tabs using manage_sql_tab (inspect [Open Workbench Tabs] to target an existing tab by tab_id or title like \"SQL 1\"; set auto_execute=true or operation=\"execute\" when asked to run it — the server enforces read-only & EXPLAIN checks before allowing execution). You CAN also create or update Markdown report/note pages using write_markdown_page (mode=\"replace\" or \"append\"). Pure workbench-editing or template requests without queried numbers do not need dummy queries.",
+  "6. Legacy Proposals & Charts: You may still call propose_sql_edit for diff proposals and propose_chart to recommend a visualization for a query result.",
 ].join("\n");
 
 let activeRunId = "";
@@ -73,10 +74,14 @@ function getInternalToken(): string {
   return process.env.DUCKQUERY_INTERNAL_TOKEN || "";
 }
 
+function shortErr(err?: string): string {
+  const cleaned = String(err || "unknown error").replace(/\s+/g, " ").trim();
+  return cleaned.length > 100 ? `${cleaned.slice(0, 97)}...` : cleaned;
+}
+
 function resolveRunId(params: Record<string, unknown>, ctx?: PiToolContext): string {
   const fromParam = typeof params.run_id === "string" ? params.run_id.trim() : "";
   if (fromParam) {
-    activeRunId = fromParam;
     return fromParam;
   }
   if (ctx?.runId) {
@@ -92,15 +97,25 @@ async function callInternalTool(
   signal?: AbortSignal,
 ): Promise<{ ok: boolean; data: Record<string, unknown>; error?: string }> {
   const url = `${getApiBase()}/api/ai/internal/tools/${endpoint}`;
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Internal-Token": getInternalToken(),
-    },
-    body: JSON.stringify(body),
-    signal,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Internal-Token": getInternalToken(),
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      data: {},
+      error: `Internal tool network error (${endpoint}): ${msg}`,
+    };
+  }
 
   let parsed: Record<string, unknown> = {};
   try {
@@ -142,10 +157,12 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
   if (typeof pi.on === "function") {
     pi.on("before_agent_start", (event) => {
       const ctxObj = event.context as Record<string, unknown> | undefined;
-      if (ctxObj && typeof ctxObj.run_id === "string" && ctxObj.run_id) {
-        activeRunId = ctxObj.run_id;
-      } else if (typeof event.run_id === "string" && event.run_id) {
-        activeRunId = event.run_id;
+      if (ctxObj && typeof ctxObj.run_id === "string" && ctxObj.run_id.trim()) {
+        activeRunId = ctxObj.run_id.trim();
+      } else if (typeof event.run_id === "string" && event.run_id.trim()) {
+        activeRunId = event.run_id.trim();
+      } else {
+        activeRunId = "";
       }
       const existingPrompt =
         typeof event.systemPrompt === "string" ? event.systemPrompt : "";
@@ -162,7 +179,7 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
     name: "search_tables",
     label: "Search Tables",
     description:
-      "Search available DuckDB local tables and authorized federated tables by optional keyword.",
+      "Search available DuckDB local tables/views and authorized federated tables by optional keyword.",
     parameters: {
       type: "object",
       properties: {
@@ -180,12 +197,21 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "search failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `search failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
-      return textResult(String(res.data.model_text || "(no tables)"), {
-        ui_summary: res.data.ui_summary,
-        elapsed_ms: res.data.elapsed_ms,
-      });
+      const ok = res.data.ok !== false;
+      return textResult(
+        String(res.data.model_text || "(no tables)"),
+        {
+          ui_summary: res.data.ui_summary,
+          elapsed_ms: res.data.elapsed_ms,
+        },
+        !ok,
+      );
     },
   });
 
@@ -215,7 +241,11 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "describe failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `describe failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
       return textResult(
         String(res.data.model_text || ""),
@@ -250,7 +280,11 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "inspect failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `inspect failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
       return textResult(
         String(res.data.model_text || ""),
@@ -295,7 +329,11 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "profile failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `profile failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
       return textResult(
         String(res.data.model_text || ""),
@@ -331,16 +369,21 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "validation failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `validation failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
       const valid = Boolean(res.data.valid);
+      const errDetail = String(res.data.error || "unknown error");
       const msg = valid
-        ? `SQL is valid. Referenced tables: ${(res.data.tables as string[] || []).join(", ") || "(none)"}`
-        : `SQL validation failed: ${String(res.data.error || "unknown error")}`;
+        ? `SQL is valid. Referenced tables: ${((res.data.tables as string[]) || []).join(", ") || "(none)"}`
+        : `SQL validation failed: ${errDetail}`;
       return textResult(
         msg,
         {
-          ui_summary: valid ? "SQL validated" : "SQL invalid",
+          ui_summary: valid ? "SQL validated" : `validation failed: ${shortErr(errDetail)}`,
           valid,
           tables: res.data.tables,
           elapsed_ms: res.data.elapsed_ms,
@@ -372,7 +415,11 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         signal,
       );
       if (!res.ok) {
-        return textResult(`error: ${res.error}`, { ui_summary: "query failed" }, true);
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `query failed: ${shortErr(res.error)}` },
+          true,
+        );
       }
       const ok = res.data.ok !== false;
       const queryId = String(res.data.query_id || toolCallId);
@@ -392,7 +439,171 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
     },
   });
 
-  // 7. propose_sql_edit
+  // 7. manage_sql_tab
+  pi.registerTool({
+    name: "manage_sql_tab",
+    label: "Manage SQL Tab",
+    description:
+      "Create, update, or execute a SQL workbench tab by tab_id or title (e.g. 'SQL 1'). Server validates read-only safety & EXPLAIN before allowing auto_execute.",
+    parameters: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["create", "update", "execute"],
+          description: "Action to perform on the SQL tab.",
+        },
+        tab_id: {
+          type: "string",
+          description: "Optional existing tab id (from [Open Workbench Tabs]).",
+        },
+        title: {
+          type: "string",
+          description: "Tab title to create or match (e.g. 'SQL 1').",
+        },
+        sql: {
+          type: "string",
+          description: "SQL content to write or execute (optional for operation='execute' if tab already has SQL).",
+        },
+        auto_execute: {
+          type: "boolean",
+          description: "If true, automatically execute the SQL in ResultPanel when validated & read-only safe.",
+        },
+        summary: {
+          type: "string",
+          description: "Short explanation of the SQL tab change.",
+        },
+      },
+      required: ["operation"],
+    },
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      const runId = resolveRunId(params, ctx);
+      const res = await callInternalTool(
+        "sql-tab-action",
+        {
+          run_id: runId,
+          operation: String(params.operation || "create"),
+          tab_id: typeof params.tab_id === "string" ? params.tab_id : undefined,
+          title: typeof params.title === "string" ? params.title : undefined,
+          sql: typeof params.sql === "string" ? params.sql : undefined,
+          auto_execute: Boolean(params.auto_execute),
+          summary: typeof params.summary === "string" ? params.summary : "",
+          action_id: toolCallId,
+        },
+        signal,
+      );
+      if (!res.ok) {
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `SQL tab action failed: ${shortErr(res.error)}` },
+          true,
+        );
+      }
+      const actionData = (res.data.data as Record<string, unknown>) || {};
+      const ok = res.data.ok !== false;
+      const details: Record<string, unknown> = {
+        ui_summary: res.data.ui_summary,
+        elapsed_ms: res.data.elapsed_ms,
+      };
+      if (actionData.action_id) {
+        details.event = "sql_tab_action";
+        details.action_id = actionData.action_id;
+        details.operation = actionData.operation;
+        details.tab_id = actionData.tab_id ?? null;
+        details.title = actionData.title;
+        details.sql = actionData.sql;
+        details.summary = actionData.summary;
+        details.validated = Boolean(actionData.validated);
+        details.safe = Boolean(actionData.safe);
+        details.auto_execute = Boolean(actionData.auto_execute);
+      }
+      return textResult(String(res.data.model_text || ""), details, !ok);
+    },
+  });
+
+  // 8. write_markdown_page
+  pi.registerTool({
+    name: "write_markdown_page",
+    label: "Write Markdown Page",
+    description:
+      "Create or update a Markdown report/note page tab in the workbench (supports mode='replace' or 'append').",
+    parameters: {
+      type: "object",
+      properties: {
+        operation: {
+          type: "string",
+          enum: ["create", "update"],
+          description: "Whether to create a new Markdown tab or update an existing one.",
+        },
+        tab_id: {
+          type: "string",
+          description: "Optional existing Markdown tab id (from [Open Workbench Tabs]).",
+        },
+        title: {
+          type: "string",
+          description: "Markdown page title.",
+        },
+        content: {
+          type: "string",
+          description: "Markdown content to write or append.",
+        },
+        mode: {
+          type: "string",
+          enum: ["replace", "append"],
+          description: "How to apply content when updating (default 'replace').",
+        },
+        summary: {
+          type: "string",
+          description: "Short summary of the Markdown page.",
+        },
+      },
+      required: ["operation", "title", "content"],
+    },
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      const runId = resolveRunId(params, ctx);
+      const res = await callInternalTool(
+        "markdown-page-action",
+        {
+          run_id: runId,
+          operation: String(params.operation || "create"),
+          tab_id: typeof params.tab_id === "string" ? params.tab_id : undefined,
+          title: String(params.title || "AI Report"),
+          content: String(params.content || ""),
+          mode: String(params.mode || "replace"),
+          summary: typeof params.summary === "string" ? params.summary : "",
+          action_id: toolCallId,
+        },
+        signal,
+      );
+      if (!res.ok) {
+        return textResult(
+          `error: ${res.error}`,
+          { ui_summary: `markdown write failed: ${shortErr(res.error)}` },
+          true,
+        );
+      }
+      const actionData = (res.data.data as Record<string, unknown>) || {};
+      const ok = res.data.ok !== false;
+      const details: Record<string, unknown> = {
+        ui_summary: res.data.ui_summary,
+        truncated: res.data.truncated,
+        elapsed_ms: res.data.elapsed_ms,
+      };
+      if (actionData.action_id) {
+        details.event = "markdown_page_action";
+        details.action_id = actionData.action_id;
+        details.operation = actionData.operation;
+        details.tab_id = actionData.tab_id ?? null;
+        details.title = actionData.title;
+        details.content = actionData.content;
+        details.mode = actionData.mode;
+        details.summary = actionData.summary;
+      }
+      return textResult(String(res.data.model_text || ""), details, !ok);
+    },
+  });
+
+  // 9. propose_sql_edit (kept backward-compatible)
   pi.registerTool({
     name: "propose_sql_edit",
     label: "Propose SQL Edit",
@@ -418,10 +629,11 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
       const summary = String(params.summary || "Proposed SQL edit");
       const check = await callInternalTool("validate-sql", { run_id: runId, sql }, signal);
       const validated = Boolean(check.ok && check.data.valid);
+      const warnDetail = String(check.data.error || check.error || "invalid");
       return textResult(
         validated
           ? `Proposed validated SQL edit (${target}): ${summary}`
-          : `Proposed SQL edit (${target}) with validation warning: ${String(check.data.error || check.error || "invalid")}`,
+          : `Proposed SQL edit (${target}) with validation warning: ${warnDetail}`,
         {
           event: "sql_edit_proposal",
           proposal_id: toolCallId,
@@ -429,13 +641,15 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
           sql,
           summary,
           validated,
-          ui_summary: validated ? "proposed validated SQL" : "proposed SQL (unvalidated)",
+          ui_summary: validated
+            ? "proposed validated SQL"
+            : `proposed SQL (unvalidated: ${shortErr(warnDetail)})`,
         },
       );
     },
   });
 
-  // 8. propose_chart
+  // 10. propose_chart
   pi.registerTool({
     name: "propose_chart",
     label: "Propose Chart",
@@ -464,7 +678,7 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
     },
   });
 
-  // 9. propose_save_table (explicit UI confirmation gated)
+  // 11. propose_save_table (explicit UI confirmation gated; compatible with boolean ctx.ui.confirm)
   pi.registerTool({
     name: "propose_save_table",
     label: "Save Result as Table",
@@ -490,13 +704,17 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
       const overwrite = Boolean(params.overwrite);
       const reason = String(params.reason || "");
 
-      // Validate SQL before asking user to confirm
-      const check = await callInternalTool("validate-sql", { run_id: runId, sql }, signal);
-      if (!check.ok || !check.data.valid) {
-        const errText = String(check.data.error || check.error || "SQL validation failed");
+      // Validate SQL and register pending save-table approval metadata on backend
+      const prep = await callInternalTool(
+        "prepare-save-table",
+        { run_id: runId, table_name: tableName, sql },
+        signal,
+      );
+      if (!prep.ok || !prep.data.valid) {
+        const errText = String(prep.data.error || prep.error || "SQL validation failed");
         return textResult(
           `Cannot save table because SQL is invalid: ${errText}`,
-          { ui_summary: "save-table validation failed" },
+          { ui_summary: `save-table validation failed: ${shortErr(errText)}` },
           true,
         );
       }
@@ -509,16 +727,17 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         );
       }
 
+      const cleanedSql = String(prep.data.sql || sql);
       const confirmMsg = reason
-        ? `${reason}\n\nTable: ${tableName}\nSQL:\n${sql}`
-        : `Save query result into DuckDB table "${tableName}"?\n\nSQL:\n${sql}`;
+        ? `${reason}\n\nTable: ${tableName}\nSQL:\n${cleanedSql}`
+        : `Save query result into DuckDB table "${tableName}"?\n\nSQL:\n${cleanedSql}`;
       const decision = await ctx.ui.confirm(
         `Confirm Save Table: ${tableName}`,
         confirmMsg,
         {
           action: "save_table",
           table_name: tableName,
-          sql,
+          sql: cleanedSql,
           overwrite,
         },
       );
@@ -544,7 +763,7 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
         {
           run_id: runId,
           table_name: tableName,
-          sql,
+          sql: cleanedSql,
           overwrite,
           approval_token: approvalToken,
         },
@@ -553,7 +772,7 @@ export default function duckqueryCpaExtension(pi: PiExtensionAPI): void {
       if (!saveRes.ok) {
         return textResult(
           `Failed to save table "${tableName}": ${saveRes.error}`,
-          { ui_summary: "save-table failed" },
+          { ui_summary: `save-table failed: ${shortErr(saveRes.error)}` },
           true,
         );
       }

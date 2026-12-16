@@ -23,7 +23,7 @@ export interface WorkbenchCommandMap {
   /** Open a table preview in a local/federated SQL editor without a dialog or execution. */
   openTableQuery: (sql: string) => void;
   /** 新建查询标签 */
-  newTab: (kind?: 'sql' | 'join' | 'set' | 'pivot') => void;
+  newTab: (kind?: 'sql' | 'markdown' | 'join' | 'set' | 'pivot') => void;
   /** 显示 / 隐藏左侧数据源面板 */
   toggleExplorer: () => void;
   /** 定位并展开一个数据库连接，保留当前查询和结果。 */

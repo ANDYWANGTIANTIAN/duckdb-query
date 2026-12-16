@@ -1,40 +1,26 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
-  Send,
-  X,
-  MessageSquarePlus,
-  Loader2,
-  Sparkles,
-  User,
   BookOpen,
-  Wand2,
-  Square,
-  Check,
-  CircleAlert,
-  ChevronRight,
-  Plus,
-  Database,
-  History,
-  GitFork,
-  Trash2,
+  FileCode2,
   FileDown,
-  Play,
-  FilePlus2,
-  GitCompareArrows,
-  BarChart3,
-  ShieldCheck,
-  Brain,
-  SlidersHorizontal,
+  FileText,
+  GitFork,
+  History,
+  Loader2,
+  MessageSquarePlus,
   Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Table2,
+  Trash2,
+  Wand2,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -43,7 +29,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { SQLHighlight } from '@/components/SQLHighlight';
+import { useDatabaseConnections } from '@/hooks/useDatabaseConnections';
 import { showErrorToast } from '@/utils/toastHelpers';
 import { invalidateAfterTableCreate } from '@/utils/cacheInvalidation';
 import {
@@ -52,41 +38,52 @@ import {
   getAiSession,
   listAiSessions,
   listAiSkills,
-  listDatabaseConnections,
   sendAgentUiResponse,
   streamAgent,
-  type AgentChartSpec,
   type AgentEvent,
   type AgentLastExecutionContext,
   type AgentMessage,
+  type AgentReferencedTable,
   type AgentSelectionContext,
+  type AgentWorkbenchTab,
   type AiSessionSummary,
   type AiSkillItem,
   type DataQaResult,
 } from '@/api';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
 import {
-  addCandidateToScope,
-  buildAgentScopeContext,
-  connectionEntry,
-  localEntry,
+  buildAllAttachDatabases,
+  candidateToReferencedTable,
   loadScopeCandidates,
-  loadSourceTables,
-  quotaBySource,
-  removeTableFromScope,
-  scopeChipLabel,
-  setSourceMode,
+  mergeReferencedTables,
+  parseDroppedTablePayload,
   sqlSourcesFrom,
-  toggleTableInScope,
-  LOCAL_SOURCE_ID,
   type ConnectionLite,
   type ScopeCandidate,
-  type ScopeEntry,
 } from './agentScope';
-import { ScopeSourceRow } from './ScopeSourceRow';
 import { useAiDock } from './aiDockContext';
-import { agentChatBus, useAgentChatBus } from './agentChatBus';
+import {
+  agentChatBus,
+  DUCKQUERY_TABLE_DRAG_MIME,
+  useAgentChatBus,
+} from './agentChatBus';
+import { AiComposer } from './AiComposer';
+import { AiMessageItem } from './AiMessageItem';
+import { SQLChangePreviewDialog } from './SQLChangePreviewDialog';
+import {
+  buildAuditWorkpaperMarkdown,
+  deriveMarkdownTitle,
+  exportMarkdownDocument,
+  type DrawerMsg,
+  type MarkdownPageActionPayload,
+  type MarkdownPageActionResult,
+  type SqlInsertOptions,
+  type SqlTabActionItem,
+  type SqlTabActionPayload,
+  type SqlTabActionResult,
+  type UiRequestItem,
+} from './aiTypes';
+
+export { buildAuditWorkpaperMarkdown, type SqlInsertOptions };
 
 /** 工具栏「对话」开关按钮，样式与 解释/格式化/收藏 统一。 */
 export function ChatToggleButton({
@@ -113,19 +110,17 @@ export function ChatToggleButton({
   );
 }
 
-export interface SqlInsertOptions {
-  target?: 'full' | 'selection' | 'new_tab';
-  selection?: AgentSelectionContext | null;
-  summary?: string;
-}
-
 export interface AiChatDrawerProps {
   open: boolean;
   onClose: () => void;
-  /** 选中表名，作为 schema 上下文 */
+  /** 选中表名，作为辅助提示（不限制全局数据源访问） */
   selectedTables: string[];
-  /** 联邦表所属外部库；后端据此 ATTACH 后才能取到远端表结构 */
+  /** 联邦表所属外部库；与 useDatabaseConnections() 合并后自动全部可用 */
   attachDatabases?: { alias: string; connectionId: string }[];
+  /** 当前工作台打开的标签页快照（供 AI 识别 SQL 1 / Markdown 页等） */
+  workbenchTabs?: AgentWorkbenchTab[];
+  /** 当前激活标签页 ID */
+  activeTabId?: string | null;
   /** 把 assistant 给出的 SQL 插入编辑器；可视化构建面板(JOIN/集合/透视)无编辑器时可不传 */
   onInsertSQL?: (sql: string, options?: SqlInsertOptions) => void;
   /** 在新建 SQL 标签中打开 SQL */
@@ -134,6 +129,14 @@ export interface AiChatDrawerProps {
   onRunInResultPanel?: (sql: string) => void | Promise<void>;
   /** 在下方图表区打开 AI 推荐的图表 */
   onOpenChart?: (spec: Record<string, unknown>, queryId?: string) => void;
+  /** AI 直接创建/修改/执行 SQL 标签页 */
+  onSqlTabAction?: (action: SqlTabActionPayload) => SqlTabActionResult;
+  /** 撤销某次 AI 对 SQL 标签页的修改 */
+  onUndoSqlTabAction?: (tabId: string, previousSql: string) => void;
+  /** 切换聚焦到指定工作台标签页 */
+  onFocusTab?: (tabId: string) => void;
+  /** AI 创建/更新 Markdown 页面（也用于普通回复「生成 Markdown 页面」） */
+  onMarkdownPageAction?: (action: MarkdownPageActionPayload) => MarkdownPageActionResult;
   /** 当前编辑器/面板生成的 SQL，用于「解释/优化」快捷动作 */
   currentSql?: string;
   /** 当前编辑器选区 SQL 与行列坐标 */
@@ -147,592 +150,29 @@ export interface AiChatDrawerProps {
   locale?: 'zh' | 'en';
 }
 
-interface AgentStep {
-  id: string;
-  tool: string;
-  summary: string;
-  running: boolean;
-  ok?: boolean;
+function isTableDragEvent(dt: DataTransfer | null | undefined): boolean {
+  if (!dt) return false;
+  const types = Array.from(dt.types || []);
+  if (types.includes(DUCKQUERY_TABLE_DRAG_MIME)) return true;
+  if (types.includes('text/plain') && !types.includes('Files')) return true;
+  return false;
 }
-
-interface SqlEditProposalItem {
-  proposal_id: string;
-  target: 'selection' | 'full' | 'new_tab';
-  sql: string;
-  summary: string;
-  validated: boolean;
-}
-
-interface ChartProposalItem {
-  spec: AgentChartSpec;
-  query_id?: string | null;
-}
-
-interface UiRequestItem {
-  run_id: string;
-  request_id: string;
-  method: 'confirm' | 'select' | 'input';
-  title: string;
-  message: string;
-  options?: string[];
-  payload?: Record<string, unknown>;
-  status: 'pending' | 'submitting' | 'confirmed' | 'cancelled' | 'submitted';
-  submittedValue?: string;
-}
-
-/** 抽屉内部消息:在 ChatMessage 之上叠加智能体轨迹(不回传后端)。 */
-interface DrawerMsg {
-  role: 'user' | 'assistant';
-  content: string;
-  thinking?: string;
-  steps?: AgentStep[];
-  sql?: string | null;
-  sqlProposals?: SqlEditProposalItem[];
-  chartProposals?: ChartProposalItem[];
-  uiRequests?: UiRequestItem[];
-  evidence?: string[];
-  failed?: boolean;
-  /** 本轮实际作用域快照:回答隔天再看也说得清数据来自哪个库 */
-  scope?: { label: string; kind: 'local' | 'connection' }[];
-  /** 拒答里点名的范围外表:渲染成「加入该表并重问」按钮 */
-  missingTables?: string[];
-  /** 触发本轮的问题,供「加入并重问」原样重发 */
-  question?: string;
-}
-
-/** 生成可审计分析底稿 Markdown（纯函数，便于单测）。 */
-export function buildAuditWorkpaperMarkdown(
-  messages: DrawerMsg[],
-  meta?: { title?: string; generatedAt?: string },
-): string {
-  const title = meta?.title || 'CPA Audit Analysis Workpaper';
-  const generatedAt = meta?.generatedAt || new Date().toISOString();
-  const lines: string[] = [
-    `# ${title}`,
-    '',
-    `- Generated At: ${generatedAt}`,
-    '',
-  ];
-
-  let turn = 0;
-  for (const msg of messages) {
-    if (msg.role === 'user') {
-      turn += 1;
-      lines.push(`## Turn ${turn} — Question`, '', msg.content.trim(), '');
-      continue;
-    }
-    lines.push(`### Turn ${turn || 1} — Analysis & Conclusion`, '');
-    if (msg.scope?.length) {
-      lines.push(
-        `**Data Scope**: ${msg.scope.map((s) => s.label).join(', ')}`,
-        '',
-      );
-    }
-    if (msg.content.trim()) {
-      lines.push(msg.content.trim(), '');
-    }
-    if (msg.steps?.length) {
-      lines.push('#### Executed Tool Steps', '');
-      for (const step of msg.steps) {
-        const status = step.running ? 'running' : step.ok ? 'ok' : 'error';
-        lines.push(`- \`${step.tool}\` (${status}): ${step.summary}`);
-      }
-      lines.push('');
-    }
-    if (msg.sql?.trim()) {
-      lines.push('#### Executed SQL', '', '```sql', msg.sql.trim(), '```', '');
-    }
-    if (msg.sqlProposals?.length) {
-      lines.push('#### Proposed SQL Edits', '');
-      for (const proposal of msg.sqlProposals) {
-        if (proposal.summary) {
-          lines.push(`- ${proposal.summary}`);
-        }
-        lines.push('```sql', proposal.sql.trim(), '```', '');
-      }
-    }
-    if (msg.evidence?.length) {
-      lines.push(
-        `#### Evidence Tables & References`,
-        '',
-        msg.evidence.map((ev) => `- \`${ev}\``).join('\n'),
-        '',
-      );
-    }
-  }
-  return lines.join('\n').trim() + '\n';
-}
-
-/** 本轮作用域小卡:把"这次查了哪些库"变成可审计的事实。 */
-function ScopeCard({ scope, label }: { scope: DrawerMsg['scope']; label: string }) {
-  if (!scope?.length) return null;
-  return (
-    <div className="mb-1.5 flex flex-wrap items-center gap-1.5 rounded border border-border/60 bg-background/40 px-2 py-1 text-xs text-muted-foreground">
-      <span>{label}</span>
-      {scope.map((s) => (
-        <span key={s.label} className="inline-flex items-center gap-1 text-foreground">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              s.kind === 'local' ? 'bg-foreground' : 'bg-info'
-            }`}
-          />
-          {s.label}
-        </span>
-      ))}
-    </div>
-  );
-}
-
-/** 统一的 SQL 卡片底部三按钮（预览 Diff / 新建标签 / 在结果区运行）。 */
-function SqlCardActions({
-  sql,
-  onPreviewApply,
-  previewLabel,
-  onOpenInNewTab,
-  newTabLabel,
-  onRunInResultPanel,
-  runLabel,
-}: {
-  sql: string;
-  onPreviewApply?: () => void;
-  previewLabel: string;
-  onOpenInNewTab?: (sql: string) => void;
-  newTabLabel: string;
-  onRunInResultPanel?: (sql: string) => void | Promise<void>;
-  runLabel: string;
-}) {
-  if (!onPreviewApply && !onOpenInNewTab && !onRunInResultPanel) return null;
-  return (
-    <div className="flex flex-wrap items-center justify-end gap-1.5 border-t border-border px-2 py-1.5">
-      {onPreviewApply && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-6 gap-1 px-2 text-xs text-primary-ink"
-          onClick={onPreviewApply}
-        >
-          <GitCompareArrows className="h-3 w-3" />
-          <span>{previewLabel}</span>
-        </Button>
-      )}
-      {onOpenInNewTab && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-6 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-          onClick={() => onOpenInNewTab(sql)}
-        >
-          <FilePlus2 className="h-3 w-3" />
-          <span>{newTabLabel}</span>
-        </Button>
-      )}
-      {onRunInResultPanel && (
-        <Button
-          type="button"
-          variant="subtle"
-          size="sm"
-          className="h-6 gap-1 px-2 text-xs"
-          onClick={() => void onRunInResultPanel(sql)}
-        >
-          <Play className="h-3 w-3" />
-          <span>{runLabel}</span>
-        </Button>
-      )}
-    </div>
-  );
-}
-
-/** 可折叠的思考过程块（消费 thinking_delta）。 */
-function ThinkingBlock({
-  thinking,
-  streaming,
-  title,
-  runningTitle,
-}: {
-  thinking: string;
-  streaming: boolean;
-  title: string;
-  runningTitle: string;
-}) {
-  const [open, setOpen] = useState(streaming);
-  const prevStreaming = useRef(streaming);
-  useEffect(() => {
-    if (streaming) setOpen(true);
-    else if (prevStreaming.current) setOpen(false);
-    prevStreaming.current = streaming;
-  }, [streaming]);
-
-  if (!thinking) return null;
-  return (
-    <div className="mb-1.5 rounded border border-border/60 bg-background/60">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-      >
-        <Brain className="h-3 w-3 shrink-0 text-primary-ink" />
-        <ChevronRight
-          className={`h-3 w-3 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}
-        />
-        <span className="truncate">{streaming ? runningTitle : title}</span>
-      </button>
-      {open && (
-        <div className="max-h-40 overflow-auto border-t border-border/60 px-2 py-1.5 text-xs whitespace-pre-wrap text-muted-foreground">
-          {thinking}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** assistant 文本按 Markdown 渲染；代码块使用 SQLHighlight（colorize 静态着色）并带三动作按钮。 */
-function AssistantMarkdown({
-  content,
-  onInsertSQL,
-  onOpenInNewTab,
-  onRunInResultPanel,
-  insertLabel,
-  newTabLabel,
-  runLabel,
-}: {
-  content: string;
-  onInsertSQL?: (sql: string) => void;
-  onOpenInNewTab?: (sql: string) => void;
-  onRunInResultPanel?: (sql: string) => void | Promise<void>;
-  insertLabel: string;
-  newTabLabel: string;
-  runLabel: string;
-}) {
-  return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        h1: ({ node: _n, ...p }) => <h3 className="mb-1 mt-2 text-sm font-semibold" {...p} />,
-        h2: ({ node: _n, ...p }) => <h3 className="mb-1 mt-2 text-sm font-semibold" {...p} />,
-        h3: ({ node: _n, ...p }) => <h3 className="mb-1 mt-2 text-sm font-semibold" {...p} />,
-        p: ({ node: _n, ...p }) => <p className="my-1 leading-relaxed" {...p} />,
-        ul: ({ node: _n, ...p }) => <ul className="my-1 list-disc space-y-0.5 pl-5" {...p} />,
-        ol: ({ node: _n, ...p }) => <ol className="my-1 list-decimal space-y-0.5 pl-5" {...p} />,
-        strong: ({ node: _n, ...p }) => <strong className="font-semibold" {...p} />,
-        a: ({ node: _n, ...p }) => (
-          <a className="text-primary-ink underline underline-offset-2" target="_blank" rel="noreferrer" {...p} />
-        ),
-        hr: () => <hr className="my-2 border-border" />,
-        blockquote: ({ node: _n, ...p }) => (
-          <blockquote className="border-l-2 border-border pl-2 text-muted-foreground" {...p} />
-        ),
-        // 跨源结果常是 4 列以上,抽屉再宽也可能放不下:表格自身按内容取宽,由外层横向滚动,
-        // 否则列会被挤成竖排(实测 420px 抽屉必现)。
-        table: ({ node: _n, ...p }) => (
-          <div className="my-1 overflow-x-auto rounded border border-border">
-            <table className="w-max min-w-full border-collapse text-xs" {...p} />
-          </div>
-        ),
-        th: ({ node: _n, ...p }) => (
-          <th
-            className="whitespace-nowrap border-b border-border bg-muted/40 px-2 py-1 text-left font-medium"
-            {...p}
-          />
-        ),
-        td: ({ node: _n, ...p }) => (
-          <td className="whitespace-nowrap border-b border-border/60 px-2 py-1" {...p} />
-        ),
-        pre: ({ children }) => <>{children}</>,
-        code: ({ node: _n, className, children, ...rest }) => {
-          const isBlock = /language-/.test(className || '');
-          const text = String(children).replace(/\n$/, '');
-          if (!isBlock) {
-            return (
-              <code className="rounded bg-background px-1 py-0.5 text-xs" {...rest}>
-                {children}
-              </code>
-            );
-          }
-          return (
-            <div className="my-1.5 overflow-hidden rounded-md border border-border bg-background">
-              <SQLHighlight
-                sql={text}
-                compact
-                scrollable
-                minHeight="36px"
-                maxHeight="220px"
-                className="border-0 rounded-none"
-              />
-              <SqlCardActions
-                sql={text}
-                onPreviewApply={onInsertSQL ? () => onInsertSQL(text) : undefined}
-                previewLabel={insertLabel}
-                onOpenInNewTab={onOpenInNewTab}
-                newTabLabel={newTabLabel}
-                onRunInResultPanel={onRunInResultPanel}
-                runLabel={runLabel}
-              />
-            </div>
-          );
-        },
-      }}
-    >
-      {content}
-    </ReactMarkdown>
-  );
-}
-
-/** 智能体探查过程步骤条:运行中展开显示当前轨迹,答案到达后自动折叠成"使用了 N 个工具"摘要
- * (向 Claude 看齐);点击标题可再展开查看 search/inspect/run_query 明细。 */
-function AgentSteps({
-  steps,
-  streaming,
-  runningTitle,
-  doneTitle,
-}: {
-  steps: AgentStep[];
-  streaming: boolean;
-  runningTitle: string;
-  doneTitle: string;
-}) {
-  const [open, setOpen] = useState(streaming);
-  const prevStreaming = useRef(streaming);
-  useEffect(() => {
-    if (streaming) setOpen(true);
-    else if (prevStreaming.current) setOpen(false);
-    prevStreaming.current = streaming;
-  }, [streaming]);
-
-  if (!steps.length) return null;
-  return (
-    <div className="mb-1.5 rounded border border-border/60 bg-background/60">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground"
-      >
-        {streaming ? (
-          <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary-ink" />
-        ) : (
-          <ChevronRight
-            className={`h-3 w-3 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}
-          />
-        )}
-        <span className="truncate">{streaming ? runningTitle : doneTitle}</span>
-      </button>
-      {open && (
-        <div className="space-y-0.5 px-2 pb-1.5">
-          {steps.map((s) => (
-            <div key={s.id} className="flex items-center gap-1.5 text-xs">
-              {s.running ? (
-                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary-ink" />
-              ) : s.ok ? (
-                <Check className="h-3 w-3 shrink-0 text-success" />
-              ) : (
-                <CircleAlert className="h-3 w-3 shrink-0 text-destructive" />
-              )}
-              <span className="font-mono text-muted-foreground">{s.tool}</span>
-              <span className="truncate text-muted-foreground/80">{s.summary}</span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 交互式审批/输入卡片（用于 Extension ui_request，如 propose_save_table）。 */
-function UiRequestCard({
-  request,
-  onRespond,
-}: {
-  request: UiRequestItem;
-  onRespond: (
-    request: UiRequestItem,
-    response: { confirmed?: boolean; value?: string; cancelled?: boolean },
-  ) => Promise<void>;
-}) {
-  const { t } = useTranslation('common');
-  const [inputValue, setInputValue] = useState('');
-  const busy = request.status === 'submitting';
-  const resolved = request.status !== 'pending' && request.status !== 'submitting';
-
-  return (
-    <div
-      data-testid={`ui-request-${request.request_id}`}
-      className="my-2 rounded-md border border-border bg-background p-2.5 text-xs"
-    >
-      <div className="flex items-center gap-1.5 font-medium text-foreground">
-        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-primary-ink" />
-        <span>{request.title || t('query.ai.uiRequestConfirmTitle', '需要确认操作')}</span>
-      </div>
-      {request.message && (
-        <p className="mt-1 whitespace-pre-wrap text-muted-foreground">{request.message}</p>
-      )}
-
-      {!resolved && request.method === 'confirm' && (
-        <div className="mt-2 flex items-center justify-end gap-1.5">
-          <Button
-            type="button"
-            variant="subtle"
-            size="sm"
-            className="h-7 px-2.5 text-xs"
-            disabled={busy}
-            onClick={() => void onRespond(request, { confirmed: false, cancelled: true })}
-          >
-            {t('query.ai.uiRequestCancel', '取消')}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 px-2.5 text-xs"
-            disabled={busy}
-            onClick={() => void onRespond(request, { confirmed: true })}
-          >
-            {busy && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-            {t('query.ai.uiRequestConfirm', '确认')}
-          </Button>
-        </div>
-      )}
-
-      {!resolved && request.method === 'select' && (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {(request.options ?? []).map((opt) => (
-            <Button
-              key={opt}
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 px-2.5 text-xs"
-              disabled={busy}
-              onClick={() => void onRespond(request, { value: opt })}
-            >
-              {opt}
-            </Button>
-          ))}
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 px-2 text-xs text-muted-foreground"
-            disabled={busy}
-            onClick={() => void onRespond(request, { cancelled: true })}
-          >
-            {t('query.ai.uiRequestCancel', '取消')}
-          </Button>
-        </div>
-      )}
-
-      {!resolved && request.method === 'input' && (
-        <div className="mt-2 flex items-center gap-1.5">
-          <Input
-            value={inputValue}
-            onChange={(e) => setInputValue(e.target.value)}
-            className="h-7 text-xs"
-            disabled={busy}
-          />
-          <Button
-            type="button"
-            size="sm"
-            className="h-7 px-2.5 text-xs"
-            disabled={busy || !inputValue.trim()}
-            onClick={() => void onRespond(request, { value: inputValue.trim() })}
-          >
-            {t('query.ai.uiRequestSubmit', '提交')}
-          </Button>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 px-2 text-xs"
-            disabled={busy}
-            onClick={() => void onRespond(request, { cancelled: true })}
-          >
-            {t('query.ai.uiRequestCancel', '取消')}
-          </Button>
-        </div>
-      )}
-
-      {resolved && (
-        <div className="mt-2 flex items-center gap-1 text-xs text-muted-foreground">
-          <Check className="h-3 w-3 text-success" />
-          <span>
-            {request.status === 'confirmed'
-              ? t('query.ai.uiRequestConfirmed', '已确认')
-              : request.status === 'cancelled'
-                ? t('query.ai.uiRequestCancelled', '已取消')
-                : t('query.ai.uiRequestSubmitted', '已提交')}
-            {request.submittedValue ? `: ${request.submittedValue}` : ''}
-          </span>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 内嵌图表提案预览卡片（支持一键打开下方 ChartView）。 */
-function ChartProposalCard({
-  proposal,
-  onOpenChart,
-}: {
-  proposal: ChartProposalItem;
-  onOpenChart?: (spec: Record<string, unknown>, queryId?: string) => void;
-}) {
-  const { t } = useTranslation('common');
-  const { spec, query_id } = proposal;
-  return (
-    <div className="my-2 rounded-md border border-border bg-background p-2.5 text-xs">
-      <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 font-medium text-foreground">
-          <BarChart3 className="h-3.5 w-3.5 text-primary-ink" />
-          {t('query.ai.chartProposalTitle', '推荐图表')}
-        </span>
-        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs uppercase text-muted-foreground">
-          {spec.type}
-        </span>
-      </div>
-      <div className="mt-1.5 space-y-0.5 text-muted-foreground">
-        {spec.x && (
-          <div>
-            X: <span className="font-mono text-foreground">{spec.x}</span>
-          </div>
-        )}
-        {spec.y?.length > 0 && (
-          <div>
-            Y ({spec.agg}): <span className="font-mono text-foreground">{spec.y.join(', ')}</span>
-          </div>
-        )}
-        {spec.reason && <p className="mt-1 text-muted-foreground">{spec.reason}</p>}
-      </div>
-      {onOpenChart && (
-        <div className="mt-2 flex justify-end">
-          <Button
-            type="button"
-            variant="subtle"
-            size="sm"
-            className="h-7 gap-1 px-2.5 text-xs"
-            onClick={() => onOpenChart(spec as unknown as Record<string, unknown>, query_id ?? undefined)}
-          >
-            <BarChart3 className="h-3.5 w-3.5" />
-            <span>{t('query.ai.openInChartView', '在下方图表区打开')}</span>
-          </Button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 输入框 @ 提及的表选择浮层触发正则:末尾 "@前缀"。 */
-const MENTION_RE = /(^|\s)@([^\s@]*)$/;
-/** 输入框 / Skill 快捷选择正则：以 / 开头且无空格。 */
-const SLASH_SKILL_RE = /^\/([^\s]*)$/;
 
 export function AiChatDrawer({
   open,
   onClose,
   selectedTables,
   attachDatabases,
+  workbenchTabs,
+  activeTabId,
   onInsertSQL,
   onOpenInNewTab,
   onRunInResultPanel,
   onOpenChart,
+  onSqlTabAction,
+  onUndoSqlTabAction,
+  onFocusTab,
+  onMarkdownPageAction,
   currentSql,
   currentSelection,
   lastExecution,
@@ -743,75 +183,72 @@ export function AiChatDrawer({
   const { t } = useTranslation('common');
   const queryClient = useContext(QueryClientContext);
   const chatBus = useAgentChatBus();
+  const { connections: dbConnections } = useDatabaseConnections();
 
   const [messages, setMessages] = useState<DrawerMsg[]>([]);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
+  const [typing, setTyping] = useState(false);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<AiSessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
   const [skills, setSkills] = useState<AiSkillItem[]>([]);
   const [activeSkill, setActiveSkill] = useState<AiSkillItem | null>(null);
   const [pinnedSelection, setPinnedSelection] = useState<AgentSelectionContext | null>(null);
-
-  // 作用域:抽屉自己的一份状态(默认继承编辑器选择),改它不影响左侧表格选择
-  const [scope, setScope] = useState<ScopeEntry[] | null>(null);
-  const [connections, setConnections] = useState<ConnectionLite[]>([]);
+  const [referencedTables, setReferencedTables] = useState<AgentReferencedTable[]>([]);
   const [candidates, setCandidates] = useState<ScopeCandidate[] | null>(null);
-  const [scopeOpen, setScopeOpen] = useState(false);
-  // 范围编辑器:按来源缓存表清单(展开时才拉),三态区分"没拉过/拉失败/空清单"
-  const [sourceTables, setSourceTables] = useState<
-    Record<string, { items: ScopeCandidate[] | null; loading: boolean; failed: boolean }>
-  >({});
-  const [expandedSource, setExpandedSource] = useState<string | null>(null);
-  const [actionsOpen, setActionsOpen] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [diffPreviewAction, setDiffPreviewAction] = useState<SqlTabActionItem | null>(null);
 
   const listRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
-  const composingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const typewriterRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const skillsLoadedRef = useRef(false);
   const confirmedSaveTableRef = useRef(false);
-  // 停靠位：工作台右侧分栏（宽度由分栏拖拽决定，不再自管宽度/上边距）
+  const dragDepthRef = useRef(0);
+  const handledActionIdsRef = useRef<Set<string>>(new Set());
+  const candidatesLoadingRef = useRef(false);
+
+  const onSqlTabActionRef = useRef(onSqlTabAction);
+  onSqlTabActionRef.current = onSqlTabAction;
+  const onMarkdownPageActionRef = useRef(onMarkdownPageAction);
+  onMarkdownPageActionRef.current = onMarkdownPageAction;
+
   const dock = useAiDock();
 
   const effectiveSelection = pinnedSelection ?? currentSelection ?? null;
   const effectiveLastExecution = lastExecution ?? chatBus.lastExecution ?? null;
 
-  const resizeComposer = () => {
-    const element = composerRef.current;
-    if (!element) return;
-    element.style.height = '0px';
-    // leading-5 (20px) and p-1 (8px): two initial lines, five visible lines maximum.
-    element.style.height = `${Math.min(Math.max(element.scrollHeight, 48), 108)}px`;
-    element.style.overflowY = element.scrollHeight > 108 ? 'auto' : 'hidden';
-  };
-  useLayoutEffect(resizeComposer, [input, open, dock]);
-  useEffect(() => {
-    const element = composerRef.current;
-    if (!element) return;
-    let width = element.getBoundingClientRect().width;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.width === width) return;
-      width = entry.contentRect.width;
-      resizeComposer();
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [open, dock]);
+  const connectionLites: ConnectionLite[] = useMemo(
+    () =>
+      (dbConnections || []).map((c) => ({
+        id: c.id,
+        name: c.name,
+        type: String(c.type),
+        status: c.status,
+      })),
+    [dbConnections],
+  );
+
+  const allAttachDatabases = useMemo(
+    () => buildAllAttachDatabases(connectionLites, attachDatabases),
+    [connectionLites, attachDatabases],
+  );
 
   const clearTypewriter = () => {
     if (typewriterRef.current) {
       clearInterval(typewriterRef.current);
       typewriterRef.current = null;
     }
+    setTyping(false);
   };
 
-  // 内容渐进流式(B):仅在未收到真实 text_delta（旧版 builtin 非流式回包）时作为平滑兜底
+  // 内容渐进流式：仅在未收到真实 text_delta（旧版非流式回包）时作为平滑兜底
   const startTypewriter = (index: number, full: string) => {
     clearTypewriter();
     if (!full) return;
+    setTyping(true);
     const stepLen = Math.max(4, Math.ceil(full.length / 60));
     let pos = 0;
     typewriterRef.current = setInterval(() => {
@@ -839,33 +276,6 @@ export function AiChatDrawer({
     [],
   );
 
-  const mentionMatch = MENTION_RE.exec(input);
-  const slashMatch = SLASH_SKILL_RE.exec(input);
-
-  // 作用域跟随编辑器实时选择,直到用户在面板/@ 里手动定制过(此后独立演化)
-  const scopeCustomizedRef = useRef(false);
-  const seedKey = JSON.stringify([
-    selectedTables || [],
-    (attachDatabases || []).map((d) => [d.alias, d.connectionId]),
-  ]);
-  useEffect(() => {
-    if (!open || scopeCustomizedRef.current) return;
-    const seeded: ScopeEntry[] = [localEntry(selectedTables || [])];
-    for (const d of attachDatabases || []) {
-      seeded.push({
-        id: d.connectionId,
-        kind: 'connection',
-        label: d.alias,
-        alias: d.alias,
-        connectionId: d.connectionId,
-        mode: 'all',
-        tables: [],
-      });
-    }
-    setScope(seeded);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, seedKey]);
-
   // 懒加载可用 CPA 审计 Skills
   useEffect(() => {
     if (!open || skillsLoadedRef.current) return;
@@ -876,57 +286,32 @@ export function AiChatDrawer({
       .catch(() => setSkills([]));
   }, [open]);
 
-  // 连接清单:打开作用域面板或 @ 时才拉(只读结构,不加载数据)
-  const needSources = scopeOpen || !!mentionMatch;
+  // 消费来自数据源右键「引用到 AI 对话」推送的引用表
   useEffect(() => {
-    if (!needSources || connections.length) return;
-    if (typeof listDatabaseConnections !== 'function') return;
-    listDatabaseConnections()
-      .then((res) =>
-        setConnections(
-          (res?.connections || []).map((c) => ({
-            id: c.id,
-            name: c.name,
-            type: String(c.type),
-          })),
-        ),
-      )
-      .catch(() => setConnections([]));
-  }, [needSources, connections.length]);
+    if (!open || chatBus.pendingReferencedTables.length === 0) return;
+    const incoming = agentChatBus.consumeReferencedTables();
+    if (incoming.length > 0) {
+      setReferencedTables((prev) => mergeReferencedTables(prev, incoming));
+      window.setTimeout(() => composerRef.current?.focus(), 0);
+    }
+  }, [open, chatBus.pendingReferencedTables]);
 
+  const requestCandidates = useCallback(() => {
+    if (candidates !== null || candidatesLoadingRef.current) return;
+    candidatesLoadingRef.current = true;
+    loadScopeCandidates(connectionLites)
+      .then((items) => setCandidates(items))
+      .catch(() => setCandidates([]))
+      .finally(() => {
+        candidatesLoadingRef.current = false;
+      });
+  }, [candidates, connectionLites]);
+
+  // 连接列表变动时允许 @ 候选重新加载
   useEffect(() => {
-    if (!mentionMatch || candidates !== null) return;
-    loadScopeCandidates(connections).then(setCandidates).catch(() => setCandidates([]));
-  }, [mentionMatch, candidates, connections]);
+    setCandidates(null);
+  }, [connectionLites]);
 
-  // 展开某个来源才去拉它的表清单
-  useEffect(() => {
-    if (!expandedSource) return;
-    const cur = sourceTables[expandedSource];
-    if (cur && (cur.items !== null || cur.loading)) return;
-    const entry = (scope ?? []).find((e) => e.id === expandedSource);
-    if (!entry) return;
-    setSourceTables((prev) => ({
-      ...prev,
-      [expandedSource]: { items: null, loading: true, failed: false },
-    }));
-    loadSourceTables(entry, connections)
-      .then((items) =>
-        setSourceTables((prev) => ({
-          ...prev,
-          [expandedSource]: { items, loading: false, failed: false },
-        })),
-      )
-      .catch(() =>
-        setSourceTables((prev) => ({
-          ...prev,
-          [expandedSource]: { items: null, loading: false, failed: true },
-        })),
-      );
-  }, [expandedSource, sourceTables, scope, connections]);
-
-  const scopeEntries = scope ?? [localEntry(selectedTables || [])];
-  const agentScope = buildAgentScopeContext(scopeEntries);
   const historyForBackend = (list: DrawerMsg[]): AgentMessage[] =>
     list.map((m) => ({ role: m.role, content: m.content }));
 
@@ -957,31 +342,44 @@ export function AiChatDrawer({
     async (
       text: string,
       options?: {
-        scopeOverride?: ScopeEntry[];
         selectionOverride?: AgentSelectionContext | null;
       },
     ) => {
       clearTypewriter();
       confirmedSaveTableRef.current = false;
-      const activeScope = options?.scopeOverride ?? scopeEntries;
-      const activeAgentScope = options?.scopeOverride
-        ? buildAgentScopeContext(options.scopeOverride)
-        : agentScope;
+
       const selectionPayload =
         options?.selectionOverride !== undefined
           ? options.selectionOverride
           : effectiveSelection;
 
-      const userMsg: DrawerMsg = { role: 'user', content: text };
+      const turnReferencedTables = [...referencedTables];
+      setReferencedTables([]);
+
+      // 确保本轮引用的外部表所属连接也在 attach_databases 中
+      const attachMap = new Map(allAttachDatabases.map((d) => [d.connection_id, d]));
+      for (const tb of turnReferencedTables) {
+        if (tb.source === 'external' && tb.connection_id && tb.alias && !attachMap.has(tb.connection_id)) {
+          attachMap.set(tb.connection_id, { alias: tb.alias, connection_id: tb.connection_id });
+        }
+      }
+      const mergedAttachDatabases = Array.from(attachMap.values());
+
+      const userMsg: DrawerMsg = {
+        role: 'user',
+        content: text,
+        ...(turnReferencedTables.length ? { referencedTables: turnReferencedTables } : {}),
+      };
       const pending: DrawerMsg = {
         role: 'assistant',
         content: '',
         thinking: '',
         steps: [],
         sqlProposals: [],
+        sqlTabActions: [],
+        markdownPageActions: [],
         chartProposals: [],
         uiRequests: [],
-        scope: activeScope.map((e) => ({ label: scopeChipLabel(e), kind: e.kind })),
       };
       const history = historyForBackend(messages);
       const pendingIndex = messages.length + 1;
@@ -1060,6 +458,68 @@ export function AiChatDrawer({
           }
           return;
         }
+        if (ev.event === 'sql_tab_action') {
+          if (handledActionIdsRef.current.has(ev.action_id)) return;
+          handledActionIdsRef.current.add(ev.action_id);
+          const autoExecute = Boolean(ev.auto_execute && ev.safe && ev.validated);
+          const result = onSqlTabActionRef.current?.({
+            actionId: ev.action_id,
+            operation: ev.operation,
+            tabId: ev.tab_id,
+            title: ev.title,
+            sql: ev.sql,
+            autoExecute,
+          });
+          const actionItem: SqlTabActionItem = {
+            action_id: ev.action_id,
+            operation: ev.operation,
+            tab_id: ev.tab_id,
+            resolvedTabId: result?.tabId ?? ev.tab_id ?? undefined,
+            title: result?.title || ev.title,
+            sql: ev.sql,
+            summary: ev.summary,
+            validated: ev.validated,
+            safe: ev.safe,
+            auto_execute: ev.auto_execute,
+            executed: result?.executed ?? autoExecute,
+            previousSql: result?.previousSql,
+            undone: false,
+          };
+          patchPending((m) => ({
+            ...m,
+            sqlTabActions: [...(m.sqlTabActions || []), actionItem],
+          }));
+          return;
+        }
+        if (ev.event === 'markdown_page_action') {
+          if (handledActionIdsRef.current.has(ev.action_id)) return;
+          handledActionIdsRef.current.add(ev.action_id);
+          const result = onMarkdownPageActionRef.current?.({
+            actionId: ev.action_id,
+            operation: ev.operation,
+            tabId: ev.tab_id,
+            title: ev.title,
+            content: ev.content,
+            mode: ev.mode,
+          });
+          patchPending((m) => ({
+            ...m,
+            markdownPageActions: [
+              ...(m.markdownPageActions || []),
+              {
+                action_id: ev.action_id,
+                operation: ev.operation,
+                tab_id: ev.tab_id,
+                resolvedTabId: result?.tabId ?? ev.tab_id ?? undefined,
+                title: result?.title || ev.title,
+                content: ev.content,
+                mode: ev.mode,
+                summary: ev.summary,
+              },
+            ],
+          }));
+          return;
+        }
         if (ev.event === 'sql_edit_proposal') {
           patchPending((m) => ({
             ...m,
@@ -1114,8 +574,6 @@ export function AiChatDrawer({
               content: m.content || (r.content ?? ''),
               sql: r.sql ?? m.sql ?? null,
               evidence: r.evidence ?? m.evidence ?? [],
-              missingTables: ev.scope_suggestions || [],
-              question: text,
             }));
           } else {
             patchPending((m) => ({
@@ -1123,8 +581,6 @@ export function AiChatDrawer({
               content: '',
               sql: r.sql ?? null,
               evidence: r.evidence ?? [],
-              missingTables: ev.scope_suggestions || [],
-              question: text,
             }));
             startTypewriter(pendingIndex, r.content ?? '');
           }
@@ -1147,6 +603,13 @@ export function AiChatDrawer({
         }
       };
 
+      const hintTables = Array.from(
+        new Set([
+          ...(selectedTables || []),
+          ...turnReferencedTables.map((tb) => tb.ref),
+        ]),
+      );
+
       try {
         await streamAgent(
           {
@@ -1154,12 +617,14 @@ export function AiChatDrawer({
             ...(activeSessionId ? { session_id: activeSessionId } : {}),
             input: { messages: [...history, { role: 'user', content: text }] },
             context: {
-              tables: activeAgentScope.tables,
-              attach_databases: activeAgentScope.attachDatabases.map((d) => ({
-                alias: d.alias,
-                connection_id: d.connectionId,
-              })),
-              scope: activeAgentScope.scope,
+              include_all_datasources: true,
+              tables: hintTables,
+              attach_databases: mergedAttachDatabases,
+              ...(workbenchTabs ? { workbench_tabs: workbenchTabs } : {}),
+              ...(activeTabId !== undefined ? { active_tab_id: activeTabId } : {}),
+              ...(turnReferencedTables.length
+                ? { referenced_tables: turnReferencedTables }
+                : {}),
               current_sql: currentSql,
               ...(selectionPayload ? { selection: selectionPayload } : {}),
               ...(effectiveLastExecution ? { last_execution: effectiveLastExecution } : {}),
@@ -1202,16 +667,19 @@ export function AiChatDrawer({
     [
       activeSessionId,
       activeSkill,
-      agentScope,
+      activeTabId,
+      allAttachDatabases,
       currentSql,
       effectiveLastExecution,
       effectiveSelection,
       locale,
       messages,
       queryClient,
-      scopeEntries,
+      referencedTables,
+      selectedTables,
       t,
       termText,
+      workbenchTabs,
     ],
   );
 
@@ -1246,7 +714,7 @@ export function AiChatDrawer({
       const list = await listAiSessions();
       setSessions(Array.isArray(list) ? list : []);
     } catch (e) {
-      showErrorToast(t, e as Error, t('query.ai.sessionLoadFailed', '加载会话列表失败'));
+      showErrorToast(t, e as Error, t('query.ai.sessionLoadFailed', '加载会话失败'));
     } finally {
       setSessionsLoading(false);
     }
@@ -1255,11 +723,12 @@ export function AiChatDrawer({
   const handleNewChat = () => {
     abortRef.current?.abort();
     clearTypewriter();
+    handledActionIdsRef.current.clear();
     setMessages([]);
     setActiveSessionId(null);
     setPinnedSelection(null);
-    scopeCustomizedRef.current = false;
-    setScope(null);
+    setReferencedTables([]);
+    setDiffPreviewAction(null);
   };
 
   const handleSwitchSession = async (sessionId: string) => {
@@ -1288,7 +757,7 @@ export function AiChatDrawer({
     try {
       const forked = await forkAiSession(sessionId);
       setActiveSessionId(forked.session_id);
-      toast.success(t('query.ai.sessionForked', '已分叉出新会话'));
+      toast.success(t('query.ai.sessionForked', '已分叉为新会话'));
       await refreshSessions();
     } catch (e) {
       showErrorToast(t, e as Error, t('query.ai.sessionActionFailed', '会话操作失败'));
@@ -1304,13 +773,13 @@ export function AiChatDrawer({
         setActiveSessionId(null);
         setMessages([]);
       }
-      toast.success(t('query.ai.sessionDeleted', '已删除会话'));
+      toast.success(t('query.ai.sessionDeleted', '会话已删除'));
     } catch (e) {
       showErrorToast(t, e as Error, t('query.ai.sessionActionFailed', '会话操作失败'));
     }
   };
 
-  const handleExportWorkpaper = () => {
+  const handleExportWorkpaper = async () => {
     if (!messages.length) {
       toast.info(t('query.ai.exportWorkpaperEmpty', '当前对话暂无可导出的内容'));
       return;
@@ -1318,17 +787,26 @@ export function AiChatDrawer({
     const markdown = buildAuditWorkpaperMarkdown(messages, {
       title: t('query.ai.agentTitle', '数据智能体'),
     });
-    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    link.href = url;
-    link.download = `audit-workpaper-${stamp}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    toast.success(t('query.ai.exportWorkpaperSuccess', '已导出审计分析底稿'));
+    try {
+      const exported = await exportMarkdownDocument(`audit-workpaper-${stamp}.md`, markdown);
+      if (exported) {
+        toast.success(t('query.ai.exportWorkpaperSuccess', '审计底稿已导出'));
+      }
+    } catch (e) {
+      showErrorToast(t, e as Error, t('query.markdown.exportFailed', '导出 Markdown 失败'));
+    }
+  };
+
+  const handleExportMarkdownPage = async (title: string, content: string) => {
+    try {
+      const exported = await exportMarkdownDocument(title, content);
+      if (exported) {
+        toast.success(t('query.ai.markdownPageExported', '已导出 Markdown 文件'));
+      }
+    } catch (e) {
+      showErrorToast(t, e as Error, t('query.markdown.exportFailed', '导出 Markdown 失败'));
+    }
   };
 
   const handleUiRequestRespond = async (
@@ -1390,127 +868,100 @@ export function AiChatDrawer({
     await sendAgent(text);
   };
 
-  // 选中候选:加入作用域(远端表会连带授权它所属连接),并清掉输入框里的 @ 片段
-  const pickMention = (cand: ScopeCandidate) => {
-    scopeCustomizedRef.current = true;
-    setScope((prev) => {
-      const cur = prev ?? scopeEntries;
-      if (cur.some((e) => e.tables.includes(cand.ref))) {
-        return removeTableFromScope(cur, cand.sourceId, cand.ref);
+  const handleToggleMentionCandidate = (cand: ScopeCandidate) => {
+    setReferencedTables((prev) => {
+      if (prev.some((tb) => tb.ref === cand.ref)) {
+        return prev.filter((tb) => tb.ref !== cand.ref);
       }
-      return addCandidateToScope(cur, cand, connections);
-    });
-    setInput((prev) => prev.replace(MENTION_RE, '$1'));
-    composerRef.current?.focus();
-  };
-
-  const pickSkill = (skill: AiSkillItem) => {
-    setActiveSkill(skill);
-    setInput('');
-    composerRef.current?.focus();
-  };
-
-  const matchedSkills = slashMatch
-    ? skills.filter((s) => {
-        const q = slashMatch[1].toLowerCase();
-        return (
-          s.name.toLowerCase().includes(q) ||
-          s.title.toLowerCase().includes(q) ||
-          s.description.toLowerCase().includes(q)
-        );
-      })
-    : [];
-
-  const pickedRefs = new Set(scopeEntries.flatMap((e) => e.tables));
-  const mentionQuota = quotaBySource(
-    mentionMatch && candidates
-      ? candidates.filter((c) => c.ref.toLowerCase().includes(mentionMatch[2].toLowerCase()))
-      : [],
-    8,
-  );
-  const mentionCandidates = mentionQuota.items;
-  const mentionGroups: { label: string; kind: 'local' | 'connection'; items: ScopeCandidate[] }[] = [];
-  for (const c of mentionCandidates) {
-    let g = mentionGroups.find((x) => x.label === c.sourceLabel);
-    if (!g) {
-      g = { label: c.sourceLabel, kind: c.kind, items: [] };
-      mentionGroups.push(g);
-    }
-    g.items.push(c);
-  }
-
-  const toggleSource = (conn: ConnectionLite) => {
-    scopeCustomizedRef.current = true;
-    setScope((prev) => {
-      const cur = prev ?? scopeEntries;
-      return cur.some((e) => e.id === conn.id)
-        ? cur.filter((e) => e.id !== conn.id)
-        : [...cur, connectionEntry(conn, 'all')];
+      return mergeReferencedTables(prev, [candidateToReferencedTable(cand, connectionLites)]);
     });
   };
 
-  const removeScopeEntry = (id: string) => {
-    scopeCustomizedRef.current = true;
-    setScope((prev) => (prev ?? scopeEntries).filter((e) => e.id !== id));
+  const handleRemoveReferencedTable = (ref: string) => {
+    setReferencedTables((prev) => prev.filter((tb) => tb.ref !== ref));
   };
 
-  const customize = (fn: (cur: ScopeEntry[]) => ScopeEntry[]) => {
-    scopeCustomizedRef.current = true;
-    setScope((prev) => fn(prev ?? scopeEntries));
-  };
-  const handleSetMode = (id: string, mode: 'all' | 'tables') =>
-    customize((cur) => setSourceMode(cur, id, mode));
-  const handleToggleTable = (id: string, ref: string) =>
-    customize((cur) => toggleTableInScope(cur, id, ref));
-  const handlePickAll = (id: string, refs: string[]) =>
-    customize((cur) =>
-      cur.map((e) =>
-        e.id === id
-          ? { ...e, mode: 'tables' as const, tables: Array.from(new Set([...e.tables, ...refs])) }
-          : e,
+  const handleUndoSqlAction = (action: SqlTabActionItem) => {
+    const tabId = action.resolvedTabId ?? action.tab_id;
+    if (!tabId || action.previousSql === undefined) return;
+    onUndoSqlTabAction?.(tabId, action.previousSql);
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.sqlTabActions?.some((a) => a.action_id === action.action_id)
+          ? {
+              ...m,
+              sqlTabActions: m.sqlTabActions.map((a) =>
+                a.action_id === action.action_id ? { ...a, undone: true } : a,
+              ),
+            }
+          : m,
       ),
     );
-  const handleClearTables = (id: string) =>
-    customize((cur) =>
-      cur.map((e) => (e.id === id ? { ...e, mode: 'tables' as const, tables: [] } : e)),
-    );
-  const reloadSource = (id: string) =>
-    setSourceTables((prev) => ({ ...prev, [id]: { items: null, loading: false, failed: false } }));
+    toast.success(t('query.ai.sqlTabActionUndone', '已撤销修改'));
+  };
 
-  const addTableAndRetry = (table: string, question?: string) => {
-    const cands = candidates || [];
-    const hit = cands.find((c) => c.display === table || c.ref === table);
-    scopeCustomizedRef.current = true;
-    const cur = scope ?? scopeEntries;
-    let next: ScopeEntry[];
-    if (hit) {
-      next = addCandidateToScope(cur, hit, connections);
-    } else {
-      const local = cur.find((e) => e.id === LOCAL_SOURCE_ID);
-      next = local
-        ? cur.map((e) =>
-            e.id === LOCAL_SOURCE_ID
-              ? { ...e, mode: 'tables' as const, tables: Array.from(new Set([...e.tables, table])) }
-              : e,
-          )
-        : [localEntry([table], 'tables'), ...cur];
+  const handleRunSqlAction = (action: SqlTabActionItem) => {
+    const tabId = action.resolvedTabId ?? action.tab_id;
+    if (onSqlTabAction) {
+      const result = onSqlTabAction({
+        actionId: `${action.action_id}-run-${Date.now()}`,
+        operation: 'execute',
+        tabId,
+        title: action.title,
+        sql: action.sql,
+        autoExecute: true,
+      });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.sqlTabActions?.some((a) => a.action_id === action.action_id)
+            ? {
+                ...m,
+                sqlTabActions: m.sqlTabActions.map((a) =>
+                  a.action_id === action.action_id
+                    ? { ...a, executed: result.executed || true, resolvedTabId: result.tabId }
+                    : a,
+                ),
+              }
+            : m,
+        ),
+      );
+      return;
     }
-    setScope(next);
-    if (question) void sendAgent(question, { scopeOverride: next });
+    if (onRunInResultPanel && action.sql.trim()) {
+      void onRunInResultPanel(action.sql);
+    }
   };
 
-  const openSourceEditor = (id: string) => {
-    setScopeOpen(true);
-    setExpandedSource((cur) => (cur === id ? cur : id));
+  const handleOpenReplyAsMarkdown = (content: string) => {
+    if (!onMarkdownPageAction) return;
+    const title = deriveMarkdownTitle(
+      content,
+      t('query.markdown.defaultTitle', '分析报告'),
+    );
+    const res = onMarkdownPageAction({
+      actionId: `reply-md-${Date.now()}`,
+      operation: 'create',
+      title,
+      content,
+      mode: 'replace',
+    });
+    toast.success(
+      t('query.ai.openAsMarkdownSuccess', '已打开 Markdown 页面：{{title}}', {
+        title: res?.title || title,
+      }),
+    );
   };
 
-  const knownAliases = scopeEntries.map((e) => e.alias).filter(Boolean) as string[];
+  const knownAliases = allAttachDatabases.map((d) => d.alias);
   const sqlSources = (sql: string) => sqlSourcesFrom(sql, knownAliases);
 
   const sqlActionPrompt = (action: 'explain' | 'optimize') =>
-    `${action === 'explain'
-      ? t('query.ai.qaExplainLead', '请解释这段 SQL 在做什么（用中文，分点说明）：')
-      : t('query.ai.qaOptimizeLead', '请帮我优化这段 SQL，并说明优化点和原因：')}\n\`\`\`sql\n${(currentSql || '').trim()}\n\`\`\``;
+    `${
+      action === 'explain'
+        ? t('query.ai.qaExplainLead', '请解释这段 SQL 在做什么（用中文，分点说明）：')
+        : t('query.ai.qaOptimizeLead', '请帮我优化这段 SQL，并说明优化点和原因：')
+    }\n\`\`\`sql\n${(currentSql || '').trim()}\n\`\`\``;
+
   const fillSqlAction = (action: 'explain' | 'optimize') => {
     setInput(sqlActionPrompt(action));
     composerRef.current?.focus();
@@ -1522,18 +973,106 @@ export function AiChatDrawer({
       agentChatBus.openChartInResultPanel(spec, queryId);
     });
 
+  // 拖拽接收左侧表引用
+  const handleDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!isTableDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setIsDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!isTableDragEvent(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isDragOver) setIsDragOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!isDragOver && dragDepthRef.current === 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLElement>) => {
+    dragDepthRef.current = 0;
+    setIsDragOver(false);
+    const dropped = parseDroppedTablePayload(e.dataTransfer, connectionLites);
+    if (!dropped) return;
+    e.preventDefault();
+    setReferencedTables((prev) => mergeReferencedTables(prev, [dropped]));
+    composerRef.current?.focus();
+  };
+
+  const starterPrompts = [
+    {
+      key: 'tables',
+      icon: Table2,
+      label: t('query.ai.starterListTables', '查看当前库有哪些表'),
+      prompt: t(
+        'query.ai.starterListTablesPrompt',
+        '请查看当前工作台有哪些可用的表，并简要说明各表内容',
+      ),
+    },
+    {
+      key: 'sql',
+      icon: FileCode2,
+      label: t('query.ai.starterWriteSql', '在 SQL 1 写一个汇总查询'),
+      prompt: t(
+        'query.ai.starterWriteSqlPrompt',
+        '请在 SQL 1 中编写一个按关键维度汇总统计的 SQL 查询',
+      ),
+    },
+    {
+      key: 'markdown',
+      icon: FileText,
+      label: t('query.ai.starterMarkdownReport', '生成 Markdown 分析报告'),
+      prompt: t(
+        'query.ai.starterMarkdownReportPrompt',
+        '请基于当前数据生成一份结构化的 Markdown 分析报告页面',
+      ),
+    },
+  ];
+
   const panel = (
     <section
       aria-label={t('query.ai.agentTitle', '数据智能体')}
-      className="flex h-full min-h-0 w-full flex-col bg-surface"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={`relative flex h-full min-h-0 w-full flex-col bg-surface transition-shadow ${
+        isDragOver ? 'ring-2 ring-inset ring-primary/60' : ''
+      }`}
     >
-      {/* 头 */}
-      <div className="flex items-center justify-between border-b border-border px-3 py-2">
-        <span className="flex items-center gap-1.5 text-sm font-medium">
-          <Sparkles className="h-4 w-4 text-primary-ink" />
-          {t('query.ai.agentTitle', '数据智能体')}
+      {/* 拖拽表引用遮罩 */}
+      {isDragOver && (
+        <div
+          data-testid="ai-drop-overlay"
+          className="pointer-events-none absolute inset-2 z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-primary/60 bg-primary/5 ring-2 ring-primary/60 backdrop-blur-xs"
+        >
+          <div className="flex h-10 w-10 items-center justify-center rounded-full border border-primary/40 bg-background text-primary-ink shadow-xs">
+            <Table2 className="h-5 w-5" />
+          </div>
+          <p className="text-sm font-medium text-foreground">
+            {t('query.ai.dropTableOverlayTitle', '松开以引用表到对话')}
+          </p>
+          <p className="px-4 text-center text-xs text-muted-foreground">
+            {t('query.ai.dropTableOverlayHint', '仅作为重点参考，不限制访问其他数据源')}
+          </p>
+        </div>
+      )}
+
+      {/* 顶部标题栏：与 QueryTabs h-10 齐平 */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-3">
+        <span className="flex min-w-0 items-center gap-1.5 text-sm font-medium text-foreground">
+          <Sparkles className="h-4 w-4 shrink-0 text-primary-ink" />
+          <span className="truncate">{t('query.ai.agentTitle', '数据智能体')}</span>
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-0.5">
           {/* 会话历史下拉 */}
           <DropdownMenu
             onOpenChange={(nextOpen) => {
@@ -1543,16 +1082,17 @@ export function AiChatDrawer({
             <DropdownMenuTrigger asChild>
               <Button
                 variant="quiet"
-                size="sm"
-                title={t('query.ai.sessions', '会话历史')}
-                aria-label={t('query.ai.sessions', '会话历史')}
+                size="icon"
+                className="h-7 w-7"
+                title={t('query.ai.sessions', '历史会话')}
+                aria-label={t('query.ai.sessions', '历史会话')}
               >
                 <History className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-64">
               <DropdownMenuLabel className="flex items-center justify-between text-xs">
-                <span>{t('query.ai.sessions', '会话历史')}</span>
+                <span>{t('query.ai.sessions', '历史会话')}</span>
                 {activeSessionId && (
                   <button
                     type="button"
@@ -1572,7 +1112,7 @@ export function AiChatDrawer({
               {sessionsLoading && (
                 <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  {t('query.ai.sessionsLoading', '正在加载会话…')}
+                  {t('query.ai.sessionsLoading', '加载会话中…')}
                 </div>
               )}
               {!sessionsLoading && sessions.length === 0 && (
@@ -1613,7 +1153,7 @@ export function AiChatDrawer({
                         type="button"
                         aria-label={`${t('query.ai.sessionDelete', '删除会话')}: ${sess.title || sess.session_id}`}
                         title={t('query.ai.sessionDelete', '删除会话')}
-                        className="rounded p-1 text-muted-foreground hover:text-destructive"
+                        className="rounded p-1 text-muted-foreground hover:text-error"
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleDeleteSession(sess.session_id);
@@ -1631,8 +1171,9 @@ export function AiChatDrawer({
             <>
               <Button
                 variant="quiet"
-                size="sm"
-                onClick={handleExportWorkpaper}
+                size="icon"
+                className="h-7 w-7"
+                onClick={() => void handleExportWorkpaper()}
                 title={t('query.ai.exportWorkpaper', '导出审计底稿 (.md)')}
                 aria-label={t('query.ai.exportWorkpaper', '导出审计底稿 (.md)')}
               >
@@ -1640,7 +1181,8 @@ export function AiChatDrawer({
               </Button>
               <Button
                 variant="quiet"
-                size="sm"
+                size="icon"
+                className="h-7 w-7"
                 onClick={handleNewChat}
                 title={t('query.ai.newChat', '新对话')}
                 aria-label={t('query.ai.newChat', '新对话')}
@@ -1651,7 +1193,8 @@ export function AiChatDrawer({
           )}
           <Button
             variant="quiet"
-            size="sm"
+            size="icon"
+            className="h-7 w-7"
             onClick={onClose}
             title={t('common.close', '关闭')}
             aria-label={t('common.close', '关闭')}
@@ -1661,158 +1204,12 @@ export function AiChatDrawer({
         </div>
       </div>
 
-      {/* 作用域常驻条:它是"能问什么"的前置条件,所以放在标题下方第一行 */}
-      <div className="relative flex items-center gap-1 border-b border-border bg-surface-elevated px-2 py-1">
-        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-          {scopeEntries.length === 0 && (
-            <span className="text-xs text-muted-foreground">
-              {t('query.ai.scopeEmpty', '未选任何数据源 · 仅普通对话')}
-            </span>
-          )}
-          {scopeEntries.map((e) => {
-            const sourceLabel = e.kind === 'local' ? t('query.ai.scopeLocalSource', '本地 DuckDB') : e.label;
-            const tableLabel = e.mode === 'all' ? t('query.ai.scopeAllTables', '全部表') : e.tables[0] || t('query.ai.scopeNoTables', '未选表');
-            return (
-              <span key={e.id} className="inline-flex min-w-0 max-w-full items-stretch overflow-hidden rounded-md border border-border-strong bg-surface-elevated text-xs">
-                <button
-                  type="button"
-                  onClick={() => openSourceEditor(e.id)}
-                  className="flex h-7 min-w-0 items-center gap-1 px-2 text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  aria-label={`${t('query.ai.scopeEdit', '编辑该数据源的范围')}: ${sourceLabel}: ${e.mode === 'tables' && e.tables.length ? e.tables.join(', ') : tableLabel}`}
-                  title={e.mode === 'tables' && e.tables.length ? e.tables.join('\n') : `${sourceLabel}: ${tableLabel}`}
-                >
-                  <span className="flex min-w-0 items-center gap-1 whitespace-nowrap">
-                    <span className="truncate text-muted-foreground">{sourceLabel}</span>
-                    <span aria-hidden="true" className="shrink-0 text-muted-foreground">·</span>
-                    <span className="flex min-w-0 items-center gap-1 text-foreground">
-                      <span className={e.mode === 'tables' && e.tables.length ? 'truncate font-mono' : 'truncate'}>
-                        {tableLabel}
-                      </span>
-                      {e.mode === 'tables' && e.tables.length > 1 && <span className="shrink-0 text-muted-foreground">+{e.tables.length - 1}</span>}
-                    </span>
-                  </span>
-                  <ChevronRight className="h-3 w-3 shrink-0 rotate-90 text-muted-foreground" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => removeScopeEntry(e.id)}
-                  aria-label={t('query.ai.scopeRemoveOne', '移出作用域：{{name}}', { name: sourceLabel })}
-                  title={t('query.ai.scopeRemoveOne', '移出作用域：{{name}}', { name: sourceLabel })}
-                  className="grid w-7 shrink-0 place-items-center border-l border-border text-muted-foreground hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            );
-          })}
-          <TooltipProvider delayDuration={300}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={() => setScopeOpen((v) => !v)}
-                  aria-label={t('query.ai.scopeAdd', '添加数据源')}
-                  className="grid h-7 w-7 shrink-0 place-items-center rounded-md border border-dashed border-border text-muted-foreground hover:border-primary/50 hover:text-primary focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">{t('query.ai.scopeAdd', '添加数据源')}</TooltipContent>
-            </Tooltip>
-          </TooltipProvider>
-        </div>
-
-        {scopeOpen && (
-          <div className="absolute left-2 right-2 top-full z-30 mt-1 overflow-hidden rounded-md border border-border bg-surface-elevated shadow-lg">
-            <div className="border-b border-border px-3 py-2">
-              <div className="text-xs font-medium">{t('query.ai.scopeTitle', '选择问数范围')}</div>
-              <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                {t(
-                  'query.ai.scopePromise',
-                  '只读取库结构（表名、字段名），不加载数据；取值一律通过带行数上限的只读查询。',
-                )}
-              </div>
-            </div>
-            <div className="max-h-72 overflow-auto">
-              {scopeEntries.map((e) => {
-                const st = sourceTables[e.id] || { items: null, loading: false, failed: false };
-                return (
-                  <ScopeSourceRow
-                    key={e.id}
-                    entry={e}
-                    tables={st.items}
-                    loading={st.loading}
-                    failed={st.failed}
-                    expanded={expandedSource === e.id}
-                    onToggleExpand={() =>
-                      setExpandedSource((cur) => (cur === e.id ? null : e.id))
-                    }
-                    onReload={() => reloadSource(e.id)}
-                    onSetMode={(mode) => handleSetMode(e.id, mode)}
-                    onToggleTable={(ref) => handleToggleTable(e.id, ref)}
-                    onPickAll={(refs) => handlePickAll(e.id, refs)}
-                    onClear={() => handleClearTables(e.id)}
-                  />
-                );
-              })}
-              {connections
-                .filter((c) => !scopeEntries.some((e) => e.id === c.id))
-                .map((c) => (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => toggleSource(c)}
-                    className="flex w-full items-center gap-2 border-b border-border px-2 py-1.5 text-left text-xs last:border-b-0 hover:bg-accent"
-                  >
-                    <Database className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                    <span className="truncate font-medium text-muted-foreground">{c.name}</span>
-                    <span className="text-xs uppercase text-muted-foreground">{c.type}</span>
-                    <span className="ml-auto text-xs text-primary-ink">
-                      {t('query.ai.scopeJoin', '加入')}
-                    </span>
-                  </button>
-                ))}
-              {!scopeEntries.length && !connections.length && (
-                <div className="px-3 py-3 text-xs text-muted-foreground">
-                  {t('query.ai.scopeNoConn', '还没有数据库连接；本地 DuckDB 表始终可问。')}
-                </div>
-              )}
-              {!scopeEntries.some((e) => e.id === LOCAL_SOURCE_ID) && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    customize((cur) => [localEntry(selectedTables || []), ...cur])
-                  }
-                  className="flex w-full items-center gap-2 border-b border-border px-2 py-1.5 text-left text-xs last:border-b-0 hover:bg-accent"
-                >
-                  <Database className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  <span className="truncate font-medium text-muted-foreground">
-                    {t('query.ai.scopeLocalSource', '本地 DuckDB')}
-                  </span>
-                  <span className="ml-auto text-xs text-primary-ink">
-                    {t('query.ai.scopeJoin', '加入')}
-                  </span>
-                </button>
-              )}
-            </div>
-            <div className="flex items-center gap-2 border-t border-border px-3 py-1.5">
-              <span className="flex-1 text-xs text-muted-foreground">
-                {t('query.ai.scopeFoot', '作用域只影响智能体能查什么，不改变左侧表格选择。')}
-              </span>
-              <Button size="sm" onClick={() => setScopeOpen(false)}>
-                {t('query.ai.scopeDone', '完成')}
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* 消息区 */}
-      <div ref={listRef} className="min-h-0 min-w-0 flex-1 space-y-3 overflow-auto p-3">
+      {/* 消息滚动区 */}
+      <div ref={listRef} className="min-h-0 min-w-0 flex-1 space-y-5 overflow-y-auto px-3.5 py-4">
         {!configured && (
-          <div className="rounded-lg border border-border bg-surface-elevated p-3 space-y-2">
+          <div className="space-y-2.5 rounded-xl border border-border bg-surface-elevated p-4">
             <div className="flex items-center gap-1.5 text-sm font-medium text-foreground">
-              <Sparkles className="h-4 w-4 text-primary shrink-0" />
+              <Sparkles className="h-4 w-4 shrink-0 text-primary-ink" />
               <span>{t('query.ai.unconfiguredTitle', '尚未配置 AI 模型')}</span>
             </div>
             <p className="text-xs leading-relaxed text-muted-foreground">
@@ -1829,29 +1226,84 @@ export function AiChatDrawer({
             )}
           </div>
         )}
+
         {configured && messages.length === 0 && (
-          <div className="space-y-3">
-            <p className="text-sm text-muted-foreground">{t('query.ai.emptyLead', '从当前 SQL 开始，或直接提问。')}</p>
-            <div className="flex flex-col items-start gap-2">
-              <Button variant="subtle" size="sm" className="h-8 w-full justify-start" disabled={!currentSql?.trim() || loading} onClick={() => fillSqlAction('explain')}>
-                <BookOpen className="h-3.5 w-3.5" />{t('query.ai.qaExplain', '解释当前 SQL')}
+          <div className="flex flex-col space-y-4 pt-3">
+            <div className="space-y-1.5">
+              <div className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-border bg-surface-elevated text-primary-ink">
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <h2 className="text-sm font-semibold text-foreground">
+                {t('query.ai.emptyTitle', '数据智能体')}
+              </h2>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t(
+                  'query.ai.emptySubtitle',
+                  '拖入左侧表即可引用，支持直接编辑 SQL 页与生成 Markdown 报告',
+                )}
+              </p>
+            </div>
+
+            {/* 推荐快捷提问卡片 */}
+            <div className="space-y-1.5">
+              {starterPrompts.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void send(item.prompt)}
+                    className="flex w-full items-center gap-2 rounded-lg border border-border/80 bg-surface-elevated px-3 py-2 text-left text-xs text-foreground transition-colors hover:border-border-strong hover:bg-surface-hover disabled:opacity-50"
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0 text-primary-ink" />
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 当前 SQL 快捷填充动作 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                variant="subtle"
+                size="sm"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                disabled={!currentSql?.trim() || loading}
+                onClick={() => fillSqlAction('explain')}
+              >
+                <BookOpen className="h-3.5 w-3.5" />
+                <span>{t('query.ai.qaExplain', '解释当前 SQL')}</span>
               </Button>
-              <Button variant="subtle" size="sm" className="h-8 w-full justify-start" disabled={!currentSql?.trim() || loading} onClick={() => fillSqlAction('optimize')}>
-                <Wand2 className="h-3.5 w-3.5" />{t('query.ai.qaOptimizeCurrent', '优化当前 SQL')}
+              <Button
+                type="button"
+                variant="subtle"
+                size="sm"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                disabled={!currentSql?.trim() || loading}
+                onClick={() => fillSqlAction('optimize')}
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                <span>{t('query.ai.qaOptimizeCurrent', '优化当前 SQL')}</span>
               </Button>
             </div>
-            {!currentSql?.trim() && <p className="text-xs text-muted-foreground">{t('query.ai.qaNeedSql', '编辑器里有 SQL 时可用')}</p>}
+
+            {/* CPA 审计技能 */}
             {skills.length > 0 && (
               <div className="space-y-1.5 pt-1">
                 <div className="text-xs font-medium text-muted-foreground">
-                  {t('query.ai.skillsTitle', 'CPA 审计技能')}
+                  {t('query.ai.skillsTitle', '审计技能')}
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {skills.slice(0, 6).map((skill) => (
                     <button
                       key={skill.name}
                       type="button"
-                      onClick={() => pickSkill(skill)}
+                      onClick={() => {
+                        setActiveSkill(skill);
+                        composerRef.current?.focus();
+                      }}
                       className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs transition-colors ${
                         activeSkill?.name === skill.name
                           ? 'border-primary bg-primary/10 text-primary-ink'
@@ -1867,462 +1319,97 @@ export function AiChatDrawer({
             )}
           </div>
         )}
-        {messages.map((m, i) => {
-          const isUser = m.role === 'user';
-          const isStreamingThis = loading && i === messages.length - 1;
-          return (
-            <div key={i} className={`flex gap-2 ${isUser ? 'flex-row-reverse' : 'flex-row'}`}>
-              {/* 头像 */}
-              <div
-                className={`mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full ${
-                  isUser ? 'bg-foreground text-background' : 'bg-muted text-foreground'
-                }`}
-              >
-                {isUser ? <User className="h-3.5 w-3.5" /> : <Sparkles className="h-3.5 w-3.5" />}
-              </div>
-              {/* 气泡 */}
-              <div
-                className={`min-w-0 max-w-full wrap-anywhere rounded-2xl px-3 py-2 text-sm ${
-                  isUser
-                    ? 'rounded-tr-sm border border-border bg-muted text-foreground'
-                    : 'rounded-tl-sm bg-muted text-foreground'
-                }`}
-              >
-                {isUser ? (
-                  <p className="whitespace-pre-wrap">{m.content}</p>
-                ) : (
-                  <>
-                    <ScopeCard scope={m.scope} label={t('query.ai.scopeThisTurn', '本轮范围')} />
-                    {m.thinking && (
-                      <ThinkingBlock
-                        thinking={m.thinking}
-                        streaming={isStreamingThis}
-                        title={t('query.ai.thinking', '思考过程')}
-                        runningTitle={t('query.ai.thinkingRunning', '正在思考…')}
-                      />
-                    )}
-                    <AgentSteps
-                      steps={m.steps || []}
-                      streaming={isStreamingThis}
-                      runningTitle={t('query.ai.agentStepsRunning', '正在探查数据…')}
-                      doneTitle={t('query.ai.agentStepsDone', '使用了 {{count}} 个工具', {
-                        count: (m.steps || []).length,
-                      })}
-                    />
-                    {m.content ? (
-                      m.failed ? (
-                        <p className="flex items-start gap-1.5 text-destructive">
-                          <CircleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                          <span>{m.content}</span>
-                        </p>
-                      ) : (
-                        <AssistantMarkdown
-                          content={m.content}
-                          onInsertSQL={onInsertSQL ? (sql) => onInsertSQL(sql) : undefined}
-                          onOpenInNewTab={onOpenInNewTab}
-                          onRunInResultPanel={onRunInResultPanel}
-                          insertLabel={t('query.ai.previewChanges', '预览修改')}
-                          newTabLabel={t('query.ai.openInNewTab', '新建 SQL 标签打开')}
-                          runLabel={t('query.ai.runInResultPanel', '在结果区运行')}
-                        />
-                      )
-                    ) : (
-                      !m.steps?.length && !m.thinking && !m.uiRequests?.length && (
-                        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                      )
-                    )}
 
-                    {/* Extension UI 交互确认卡片 */}
-                    {!!m.uiRequests?.length &&
-                      m.uiRequests.map((req) => (
-                        <UiRequestCard
-                          key={req.request_id}
-                          request={req}
-                          onRespond={handleUiRequestRespond}
-                        />
-                      ))}
-
-                    {/* SQL 编辑提案卡片 */}
-                    {!!m.sqlProposals?.length &&
-                      m.sqlProposals.map((proposal) => (
-                        <div
-                          key={proposal.proposal_id}
-                          className="my-1.5 overflow-hidden rounded-md border border-border bg-background"
-                        >
-                          <div className="flex items-center justify-between gap-2 border-b border-border px-2 py-1 text-xs text-muted-foreground">
-                            <span className="truncate">{proposal.summary || t('query.ai.previewChanges', '预览修改')}</span>
-                            <span
-                              className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
-                                proposal.validated
-                                  ? 'bg-success/10 text-success'
-                                  : 'bg-warning/10 text-warning'
-                              }`}
-                            >
-                              {proposal.validated
-                                ? t('query.ai.sqlValidated', '已校验')
-                                : t('query.ai.sqlUnvalidated', '未校验')}
-                            </span>
-                          </div>
-                          <SQLHighlight
-                            sql={proposal.sql}
-                            compact
-                            scrollable
-                            minHeight="36px"
-                            maxHeight="220px"
-                            className="border-0 rounded-none"
-                          />
-                          <SqlCardActions
-                            sql={proposal.sql}
-                            onPreviewApply={
-                              onInsertSQL
-                                ? () =>
-                                    onInsertSQL(proposal.sql, {
-                                      target: proposal.target,
-                                      selection: effectiveSelection,
-                                      summary: proposal.summary,
-                                    })
-                                : undefined
-                            }
-                            previewLabel={
-                              proposal.target === 'selection'
-                                ? t('query.ai.applySelection', '应用到选区')
-                                : t('query.ai.previewChanges', '预览修改')
-                            }
-                            onOpenInNewTab={onOpenInNewTab}
-                            newTabLabel={t('query.ai.openInNewTab', '新建 SQL 标签打开')}
-                            onRunInResultPanel={onRunInResultPanel}
-                            runLabel={t('query.ai.runInResultPanel', '在结果区运行')}
-                          />
-                        </div>
-                      ))}
-
-                    {/* 内嵌图表提案卡片 */}
-                    {!!m.chartProposals?.length &&
-                      m.chartProposals.map((cp, idx) => (
-                        <ChartProposalCard
-                          key={`${cp.query_id ?? 'chart'}-${idx}`}
-                          proposal={cp}
-                          onOpenChart={handleOpenChartCallback}
-                        />
-                      ))}
-
-                    {/* 拒答里点名的范围外表:一键加进作用域并原样重问 */}
-                    {!!m.missingTables?.length && !loading && (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                        {m.missingTables.map((tbl) => (
-                          <button
-                            key={tbl}
-                            type="button"
-                            onClick={() => addTableAndRetry(tbl, m.question)}
-                            className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-elevated px-2 py-0.5 text-xs text-foreground hover:bg-primary/20"
-                          >
-                            <Plus className="h-3 w-3" />
-                            {t('query.ai.scopeAddTable', '加入「{{name}}」并重问', { name: tbl })}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* 本次实际执行的 SQL（使用 SQLHighlight colorize，禁止实例化 Monaco editor） */}
-                    {m.sql && (
-                      <div className="my-1.5 overflow-hidden rounded-md border border-border bg-background">
-                        <div className="flex items-center gap-1.5 border-b border-border px-2 py-1 text-xs text-muted-foreground">
-                          {sqlSources(m.sql).length > 1 && (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-surface-elevated px-1.5 py-0.5 text-foreground">
-                              {t('query.ai.crossSource', '跨源查询 · {{list}}', {
-                                list: sqlSources(m.sql).join(' × '),
-                              })}
-                            </span>
-                          )}
-                          <span className="ml-auto">
-                            {t('query.ai.sqlExecuted', '本次实际执行的查询')}
-                          </span>
-                        </div>
-                        <SQLHighlight
-                          sql={m.sql}
-                          compact
-                          scrollable
-                          minHeight="36px"
-                          maxHeight="220px"
-                          className="border-0 rounded-none"
-                        />
-                        <SqlCardActions
-                          sql={m.sql}
-                          onPreviewApply={onInsertSQL ? () => onInsertSQL(m.sql!) : undefined}
-                          previewLabel={t('query.ai.previewChanges', '预览修改')}
-                          onOpenInNewTab={onOpenInNewTab}
-                          newTabLabel={t('query.ai.openInNewTab', '新建 SQL 标签打开')}
-                          onRunInResultPanel={onRunInResultPanel}
-                          runLabel={t('query.ai.runInResultPanel', '在结果区运行')}
-                        />
-                      </div>
-                    )}
-
-                    {!!m.evidence?.length && (
-                      <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                        {t('query.ai.evidence', '依据')}:
-                        {m.evidence.map((id) => {
-                          const remote = id.includes('.');
-                          return (
-                            <span
-                              key={id}
-                              className="inline-flex items-center gap-1 rounded bg-background px-1 py-0.5 font-mono"
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  remote ? 'bg-info' : 'bg-foreground'
-                                }`}
-                              />
-                              {id}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
-          );
-        })}
+        {messages.map((m, i) => (
+          <AiMessageItem
+            key={i}
+            message={m}
+            isStreaming={(loading || typing) && i === messages.length - 1}
+            effectiveSelection={effectiveSelection}
+            sqlSources={sqlSources}
+            onInsertSQL={onInsertSQL}
+            onOpenInNewTab={onOpenInNewTab}
+            onRunInResultPanel={onRunInResultPanel}
+            onOpenChart={handleOpenChartCallback}
+            onFocusTab={onFocusTab}
+            onOpenSqlDiff={(action) => setDiffPreviewAction(action)}
+            onUndoSqlAction={onUndoSqlTabAction ? handleUndoSqlAction : undefined}
+            onRunSqlAction={handleRunSqlAction}
+            onExportMarkdown={handleExportMarkdownPage}
+            onOpenReplyAsMarkdown={onMarkdownPageAction ? handleOpenReplyAsMarkdown : undefined}
+            onRespondUiRequest={handleUiRequestRespond}
+          />
+        ))}
       </div>
 
-      {/* Composer */}
-      <div className="shrink-0 border-t border-border p-3">
-        {/* 已附加选区 / 激活 Skill 上下文标签 */}
-        {(effectiveSelection || activeSkill) && (
-          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
-            {effectiveSelection && (
-              <span className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-foreground">
-                <span className="font-mono text-muted-foreground">
-                  {t('query.ai.selectionBadge', '选区 L{{start}}-L{{end}}', {
-                    start: effectiveSelection.start_line,
-                    end: effectiveSelection.end_line,
-                  })}
-                </span>
-                {pinnedSelection && (
-                  <button
-                    type="button"
-                    aria-label={t('query.ai.clearSelection', '清除选区上下文')}
-                    onClick={() => setPinnedSelection(null)}
-                    className="text-muted-foreground hover:text-foreground"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </span>
-            )}
-            {activeSkill && (
-              <span className="inline-flex items-center gap-1 rounded-md border border-primary/40 bg-primary/10 px-2 py-0.5 text-xs text-primary-ink">
-                <SlidersHorizontal className="h-3 w-3" />
-                <span>/{activeSkill.name}</span>
-                <button
-                  type="button"
-                  aria-label={t('query.ai.skillClear', '清除技能')}
-                  onClick={() => setActiveSkill(null)}
-                  className="hover:text-foreground"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            )}
-          </div>
-        )}
+      {/* 底部统一输入卡 */}
+      <AiComposer
+        input={input}
+        onInputChange={setInput}
+        loading={loading}
+        configured={configured}
+        currentSql={currentSql}
+        referencedTables={referencedTables}
+        onRemoveReferencedTable={handleRemoveReferencedTable}
+        onToggleMentionCandidate={handleToggleMentionCandidate}
+        candidates={candidates}
+        onRequestCandidates={requestCandidates}
+        skills={skills}
+        activeSkill={activeSkill}
+        onSelectSkill={(skill) => setActiveSkill(skill)}
+        onClearSkill={() => setActiveSkill(null)}
+        effectiveSelection={effectiveSelection}
+        pinnedSelection={pinnedSelection}
+        onClearPinnedSelection={() => setPinnedSelection(null)}
+        onSend={send}
+        onStop={() => abortRef.current?.abort()}
+        onQuickSqlAction={(action) => void send(sqlActionPrompt(action))}
+        composerRef={composerRef}
+        dockKey={dock}
+      />
 
-        <div className="relative rounded-md border border-border bg-background p-2 focus-within:border-border-strong focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1 focus-within:ring-offset-surface">
-          {actionsOpen && (
-            <div className="absolute bottom-full left-0 z-30 mb-2 min-w-48 overflow-hidden rounded-md border border-border bg-surface-elevated shadow-lg">
-              <button
-                type="button"
-                disabled={!currentSql?.trim() || loading}
-                onClick={() => {
-                  setActionsOpen(false);
-                  void send(sqlActionPrompt('explain'));
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-accent disabled:opacity-40"
-              >
-                <BookOpen className="h-3.5 w-3.5" />
-                {t('query.ai.qaExplain', '解释当前 SQL')}
-              </button>
-              <button
-                type="button"
-                disabled={!currentSql?.trim() || loading}
-                onClick={() => {
-                  setActionsOpen(false);
-                  void send(sqlActionPrompt('optimize'));
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs hover:bg-accent disabled:opacity-40"
-              >
-                <Wand2 className="h-3.5 w-3.5" />
-                {t('query.ai.qaOptimize', '优化建议')}
-              </button>
-              {!currentSql?.trim() && (
-                <div className="border-t border-border px-3 py-1.5 text-xs text-muted-foreground">
-                  {t('query.ai.qaNeedSql', '编辑器里有 SQL 时可用')}
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="relative">
-            {/* / Skill 快捷选择浮层 */}
-            {slashMatch && matchedSkills.length > 0 && (
-              <div className="absolute bottom-full left-0 z-20 mb-1 max-h-56 w-full overflow-auto rounded-md border border-border bg-surface shadow-lg">
-                <div className="bg-surface-elevated px-2 py-1 text-xs font-medium text-muted-foreground">
-                  {t('query.ai.skillsTitle', 'CPA 审计技能')}
-                </div>
-                {matchedSkills.map((skill) => (
-                  <button
-                    key={skill.name}
-                    type="button"
-                    onClick={() => pickSkill(skill)}
-                    className="flex w-full flex-col items-start gap-0.5 px-2.5 py-1.5 text-left text-xs hover:bg-accent"
-                  >
-                    <span className="font-mono font-medium text-foreground">
-                      /{skill.name}
-                      {skill.title && skill.title !== skill.name ? ` · ${skill.title}` : ''}
-                    </span>
-                    {skill.description && (
-                      <span className="line-clamp-1 text-muted-foreground">
-                        {skill.description}
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {/* @ 选表浮层 */}
-            {mentionCandidates.length > 0 && (
-              <div className="absolute bottom-full left-0 z-10 mb-1 max-h-56 w-full overflow-auto rounded-md border border-border bg-surface shadow-lg">
-                {mentionGroups.map((g) => (
-                  <div key={g.label}>
-                    <div className="flex items-center gap-1.5 bg-surface-elevated px-2 py-1 text-xs text-muted-foreground">
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          g.kind === 'local' ? 'bg-foreground' : 'bg-info'
-                        }`}
-                      />
-                      {g.label}
-                    </div>
-                    {g.items.map((c) => {
-                      const on = pickedRefs.has(c.ref);
-                      return (
-                        <button
-                          key={c.ref}
-                          type="button"
-                          onClick={() => pickMention(c)}
-                          className="flex w-full items-center gap-2 px-2 py-1.5 text-left text-xs hover:bg-accent"
-                        >
-                          <span
-                            className={`grid h-3.5 w-3.5 shrink-0 place-items-center rounded-sm border text-xs text-background ${
-                              on ? 'border-foreground bg-foreground' : 'border-border'
-                            }`}
-                            aria-hidden
-                          >
-                            {on ? '✓' : ''}
-                          </span>
-                          <span className="truncate font-mono text-xs">{c.display}</span>
-                          {!!c.rowCount && (
-                            <span className="ml-auto shrink-0 text-xs text-muted-foreground">
-                              {c.kind === 'connection'
-                                ? t('query.ai.mentionRowsApprox', '约 {{n}} 行', { n: c.rowCount })
-                                : t('query.ai.mentionRows', '{{n}} 行', { n: c.rowCount })}
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                    {!!mentionQuota.overflow[g.items[0].sourceId] && (
-                      <div className="px-2 py-1 text-xs text-muted-foreground">
-                        {t('query.ai.mentionMore', '还有 {{n}} 张，继续输入以缩小范围', {
-                          n: mentionQuota.overflow[g.items[0].sourceId],
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ))}
-                <div className="border-t border-border px-2 py-1 text-xs text-muted-foreground">
-                  {t('query.ai.mentionFoot', '选中数据库表会自动把该连接加入本轮范围')}
-                </div>
-              </div>
-            )}
-
-            <Textarea
-              ref={composerRef}
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onFocus={() => setActionsOpen(false)}
-              onCompositionStart={() => { composingRef.current = true; }}
-              onCompositionEnd={() => { composingRef.current = false; }}
-              onKeyDown={(e) => {
-                if (composingRef.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                if (e.key !== 'Enter' || e.shiftKey) return;
-                e.preventDefault();
-                if (slashMatch && matchedSkills.length) pickSkill(matchedSkills[0]);
-                else if (mentionCandidates.length) pickMention(mentionCandidates[0]);
-                else void send();
-              }}
-              placeholder={
-                configured
-                  ? t('query.ai.composerPlaceholder', '问数据智能体…')
-                  : t('query.ai.unconfiguredTitle', '尚未配置 AI 模型')
-              }
-              aria-label={t('query.ai.composerLabel', '向数据智能体提问')}
-              className="min-h-0 resize-none border-0 bg-transparent p-1 leading-5 caret-primary focus-visible:ring-0 focus-visible:ring-offset-0"
-              disabled={loading || !configured}
-            />
-            <div className="mt-2 flex items-center justify-between gap-2">
-              <Button
-                type="button"
-                variant="quiet"
-                size="icon"
-                onClick={() => setActionsOpen((v) => !v)}
-                disabled={!configured}
-                title={t('query.ai.moreActions', '更多动作')}
-                aria-label={t('query.ai.moreActions', '更多动作')}
-                aria-expanded={actionsOpen}
-              >
-                <Plus className="h-4 w-4" />
-              </Button>
-              {loading ? (
-                <Button
-                  type="button"
-                  size="icon"
-                  variant="subtle"
-                  onClick={() => abortRef.current?.abort()}
-                  title={t('query.ai.stop', '停止')}
-                  aria-label={t('query.ai.stop', '停止')}
-                >
-                  <Square className="h-4 w-4" />
-                </Button>
-              ) : (
-                <Button
-                  type="button"
-                  size="icon"
-                  disabled={!configured || !input.trim()}
-                  onClick={() => void send()}
-                  title={t('query.ai.send', '发送')}
-                  aria-label={t('query.ai.send', '发送')}
-                >
-                  <Send className="h-4 w-4" />
-                </Button>
-              )}
-            </div>
-          </div>
-        </div>
-        <details className="mt-2 text-xs text-muted-foreground">
-          <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring">
-            {t('query.ai.usageHelp', '使用说明')}
-          </summary>
-          <div className="mt-2 space-y-2 leading-relaxed">
-            <p>{t('query.ai.agentEmpty', '问我关于你数据的任何问题。我会查看表结构、验证真实取值、试跑只读查询后再回答;输入 @ 可指定表。')}</p>
-            <p>{t('query.ai.agentHint', '智能体会执行只读、限行、可取消的探查查询；最终 SQL 先预览差异，确认后写入编辑器')}</p>
-          </div>
-        </details>
-      </div>
+      {/* SQL 标签页变更对比弹窗（单实例 Monaco Diff） */}
+      {diffPreviewAction && diffPreviewAction.previousSql !== undefined && (
+        <SQLChangePreviewDialog
+          beforeSql={diffPreviewAction.previousSql}
+          afterSql={diffPreviewAction.sql}
+          targetLabel={diffPreviewAction.title}
+          summary={diffPreviewAction.summary}
+          stale={false}
+          targetClosed={false}
+          onCancel={() => setDiffPreviewAction(null)}
+          onApply={() => {
+            const tabId = diffPreviewAction.resolvedTabId ?? diffPreviewAction.tab_id;
+            if (onSqlTabAction) {
+              onSqlTabAction({
+                actionId: `${diffPreviewAction.action_id}-reapply-${Date.now()}`,
+                operation: 'update',
+                tabId,
+                title: diffPreviewAction.title,
+                sql: diffPreviewAction.sql,
+                autoExecute: false,
+              });
+            }
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.sqlTabActions?.some((a) => a.action_id === diffPreviewAction.action_id)
+                  ? {
+                      ...m,
+                      sqlTabActions: m.sqlTabActions.map((a) =>
+                        a.action_id === diffPreviewAction.action_id
+                          ? { ...a, undone: false }
+                          : a,
+                      ),
+                    }
+                  : m,
+              ),
+            );
+            setDiffPreviewAction(null);
+          }}
+        />
+      )}
     </section>
   );
+
   return dock ? createPortal(panel, dock) : panel;
 }

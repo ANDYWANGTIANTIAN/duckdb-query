@@ -1,7 +1,7 @@
 import * as React from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import { Code, GitMerge, Layers, Table2, Plus, X, ScanSearch, Sparkles } from "lucide-react";
+import { Code, FileText, GitMerge, Layers, Table2, Plus, X, ScanSearch, Sparkles } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -10,8 +10,11 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import type { AgentWorkbenchTab } from "@/api";
 import { SQLPreview } from "../components/SQLPreview";
 import { SQLQueryPanel } from "../SQLQuery";
+import type { SqlTabImperativeHandler } from "../SQLQuery/SQLQueryPanel";
+import { MarkdownPagePanel } from "../MarkdownPage/MarkdownPagePanel";
 import { JoinQueryPanel } from "../JoinQuery";
 import { SetOperationsPanel } from "../SetOperations";
 import { PivotPanel } from "../PivotTable/PivotPanel";
@@ -46,7 +49,7 @@ import { IS_DEMO } from '@/demo/isDemo';
 /**
  * 查询标签组件（graphite redesign）
  *
- * - 标签即编辑器：可同时开多个 SQL 标签；JOIN / 集合 / 透视是「构建器」标签，
+ * - 标签即编辑器：可同时开多个 SQL / Markdown 标签；JOIN / 集合 / 透视是「构建器」标签，
  *   各一个实例，可关闭、可从「+」重新打开（默认全部打开，功能入口不减少）。
  * - 标签内容 KeepAlive：首次激活才挂载，切走只隐藏，保留编辑器与构建器状态。
  * - 历史 / 收藏 / 运行记录移到左侧资源面板，经 QueryTabsHandle.loadSql 回填。
@@ -57,13 +60,20 @@ export type QueryTabKind = WorkbenchTabId;
 interface WorkbenchTab {
   id: string;
   kind: QueryTabKind;
-  /** SQL 标签序号（标题 SQL 1、SQL 2…） */
+  /** SQL 或 Markdown 标签序号（标题 SQL 1、SQL 2… / Markdown 1…） */
   seq?: number;
+  /** 自定义标签标题（AI 创建或用户重命名 Markdown/SQL 页时设置） */
+  title?: string;
   source?: TableSource;
+}
+
+function normalizeTabTitle(value?: string | null): string {
+  return (value ?? '').trim().toLowerCase().replace(/\s+/g, '');
 }
 
 const KIND_META: Record<QueryTabKind, { labelKey: string; icon: React.ComponentType<{ className?: string }> }> = {
   sql: { labelKey: "query.tabs.sql", icon: Code },
+  markdown: { labelKey: "query.tabs.markdown", icon: FileText },
   join: { labelKey: "query.tabs.join", icon: GitMerge },
   set: { labelKey: "query.tabs.set", icon: Layers },
   pivot: { labelKey: "query.tabs.pivot", icon: Table2 },
@@ -146,14 +156,28 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
 
   // ===== 标签模型 =====
   const [tabs, setTabs] = React.useState<WorkbenchTab[]>(DEFAULT_TABS);
+  const tabsRef = React.useRef<WorkbenchTab[]>(DEFAULT_TABS);
+  tabsRef.current = tabs;
   const [activeTabId, setActiveTabId] = React.useState<string>(() =>
     DEFAULT_TABS.find((tab) => tab.kind === activeTab)?.id ?? DEFAULT_TABS[0].id
   );
+  const activeTabIdRef = React.useRef<string>(activeTabId);
+  activeTabIdRef.current = activeTabId;
   const [visited, setVisited] = React.useState<Set<string>>(() => new Set([activeTabId]));
   /** 最近一次激活的 SQL 标签：历史/下钻回填的目标 */
   const lastSqlTabIdRef = React.useRef<string>("sql-1");
   const sqlSeqRef = React.useRef(1);
-  const sqlDraftsRef = React.useRef<Record<string, string>>({});
+  const mdSeqRef = React.useRef(0);
+  const sqlDraftsRef = React.useRef<Record<string, string>>({ 'sql-1': '' });
+  const initialSqlByTabRef = React.useRef<Record<string, string>>({});
+  const sqlTabHandlersRef = React.useRef<Map<string, SqlTabImperativeHandler>>(new Map());
+  const sqlChangeCallbacksRef = React.useRef<Map<string, (sql: string) => void>>(new Map());
+  const sqlTabRegisterCallbacksRef = React.useRef<
+    Map<string, (handler: SqlTabImperativeHandler | null) => void>
+  >(new Map());
+  const markdownDraftsRef = React.useRef<Record<string, string>>({});
+  const [markdownDrafts, setMarkdownDrafts] = React.useState<Record<string, string>>({});
+  const [draftRevision, setDraftRevision] = React.useState(0);
   const activeTabObj = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
   const [sqlTablesById, setSqlTablesById] = React.useState<Record<string, SelectedTable[]>>(() => ({ 'sql-1': selectedTablesByTab.sql || [] }));
   const incomingSqlTables = selectedTablesByTab.sql;
@@ -165,11 +189,54 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   const selectedTables = activeTabObj?.kind === 'sql'
     ? sqlTablesById[activeTabId] || [] : selectedTablesByTab[activeTab] || [];
 
+  const tabLabel = React.useCallback(
+    (tab: WorkbenchTab): string => {
+      if (tab.title?.trim()) return tab.title.trim();
+      if (tab.kind === 'sql') {
+        return `${tab.source?.type === 'quack' ? `${tab.source.connectionName} · ` : ''}SQL ${tab.seq ?? ''}`.trim();
+      }
+      if (tab.kind === 'markdown') {
+        const base = t('query.tabs.markdown', 'Markdown');
+        return tab.seq ? `${base} ${tab.seq}` : base;
+      }
+      return t(KIND_META[tab.kind].labelKey);
+    },
+    [t],
+  );
+
+  const getSqlChangeHandler = React.useCallback((tabId: string) => {
+    let cb = sqlChangeCallbacksRef.current.get(tabId);
+    if (!cb) {
+      cb = (sql: string) => {
+        if (sqlDraftsRef.current[tabId] === sql) return;
+        sqlDraftsRef.current[tabId] = sql;
+        setDraftRevision((v) => v + 1);
+      };
+      sqlChangeCallbacksRef.current.set(tabId, cb);
+    }
+    return cb;
+  }, []);
+
+  const getSqlTabRegisterHandler = React.useCallback((tabId: string) => {
+    let cb = sqlTabRegisterCallbacksRef.current.get(tabId);
+    if (!cb) {
+      cb = (handler: SqlTabImperativeHandler | null) => {
+        if (handler) {
+          sqlTabHandlersRef.current.set(tabId, handler);
+        } else {
+          sqlTabHandlersRef.current.delete(tabId);
+        }
+      };
+      sqlTabRegisterCallbacksRef.current.set(tabId, cb);
+    }
+    return cb;
+  }, []);
 
   const activate = React.useCallback(
-    (id: string, list: WorkbenchTab[] = tabs) => {
+    (id: string, list: WorkbenchTab[] = tabsRef.current) => {
       const target = list.find((tab) => tab.id === id);
       if (!target) return;
+      activeTabIdRef.current = id;
       setActiveTabId(id);
       setVisited((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
       if (target.kind === 'sql') {
@@ -178,44 +245,90 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
       }
       if (target.kind !== activeTab) onTabChange(target.kind);
     },
-    [tabs, activeTab, onTabChange, onRestoreSqlTables, sqlTablesById]
+    [activeTab, onTabChange, onRestoreSqlTables, sqlTablesById]
   );
 
-  /** 打开（或聚焦）某类标签；SQL 每次新建。返回目标标签 id。 */
+  /** 打开（或聚焦）某类标签；SQL / Markdown 每次新建。返回目标标签 id。 */
   const openTab = React.useCallback(
-    (kind: QueryTabKind): string => {
-      if (kind !== 'sql') {
-        const existing = tabs.find((tab) => tab.kind === kind);
-        if (existing) {
-          activate(existing.id);
-          return existing.id;
-        }
-        const next = [...tabs, { id: kind, kind }];
+    (kind: QueryTabKind, options?: { title?: string }): string => {
+      const currentTabs = tabsRef.current;
+      if (kind === 'sql') {
+        sqlSeqRef.current += 1;
+        const id = `sql-${sqlSeqRef.current}`;
+        const trimmedTitle = options?.title?.trim();
+        const newTab: WorkbenchTab = {
+          id,
+          kind: 'sql',
+          seq: sqlSeqRef.current,
+          ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        };
+        const next = [...currentTabs, newTab];
+        sqlDraftsRef.current[id] = '';
+        tabsRef.current = next;
         setTabs(next);
-        activate(kind, next);
-        return kind;
+        activate(id, next);
+        return id;
       }
-      sqlSeqRef.current += 1;
-      const id = `sql-${sqlSeqRef.current}`;
-      const next = [...tabs, { id, kind: 'sql' as const, seq: sqlSeqRef.current }];
+      if (kind === 'markdown') {
+        mdSeqRef.current += 1;
+        const id = `md-${mdSeqRef.current}`;
+        const trimmedTitle = options?.title?.trim();
+        const newTab: WorkbenchTab = {
+          id,
+          kind: 'markdown',
+          seq: mdSeqRef.current,
+          ...(trimmedTitle ? { title: trimmedTitle } : {}),
+        };
+        const next = [...currentTabs, newTab];
+        markdownDraftsRef.current[id] = '';
+        setMarkdownDrafts((prev) => ({ ...prev, [id]: '' }));
+        tabsRef.current = next;
+        setTabs(next);
+        activate(id, next);
+        return id;
+      }
+      const existing = currentTabs.find((tab) => tab.kind === kind);
+      if (existing) {
+        activate(existing.id, currentTabs);
+        return existing.id;
+      }
+      const next = [...currentTabs, { id: kind, kind }];
+      tabsRef.current = next;
       setTabs(next);
-      activate(id, next);
-      return id;
+      activate(kind, next);
+      return kind;
     },
-    [tabs, activate]
+    [activate]
   );
 
   const closeTab = React.useCallback(
     (id: string) => {
-      const index = tabs.findIndex((tab) => tab.id === id);
+      const currentTabs = tabsRef.current;
+      const index = currentTabs.findIndex((tab) => tab.id === id);
       if (index < 0) return;
-      let next = tabs.filter((tab) => tab.id !== id);
+      let next = currentTabs.filter((tab) => tab.id !== id);
       if (next.length === 0) {
         sqlSeqRef.current += 1;
-        next = [{ id: `sql-${sqlSeqRef.current}`, kind: 'sql', seq: sqlSeqRef.current }];
+        const fallbackId = `sql-${sqlSeqRef.current}`;
+        sqlDraftsRef.current[fallbackId] = '';
+        next = [{ id: fallbackId, kind: 'sql', seq: sqlSeqRef.current }];
       }
+      tabsRef.current = next;
       setTabs(next);
       delete sqlDraftsRef.current[id];
+      delete initialSqlByTabRef.current[id];
+      sqlTabHandlersRef.current.delete(id);
+      sqlChangeCallbacksRef.current.delete(id);
+      sqlTabRegisterCallbacksRef.current.delete(id);
+      if (id in markdownDraftsRef.current) {
+        delete markdownDraftsRef.current[id];
+        setMarkdownDrafts((prev) => {
+          if (!(id in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[id];
+          return copy;
+        });
+      }
       setVisited((prev) => {
         const copy = new Set(prev);
         copy.delete(id);
@@ -224,9 +337,9 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
       if (lastSqlTabIdRef.current === id) {
         lastSqlTabIdRef.current = next.find((tab) => tab.kind === 'sql')?.id ?? '';
       }
-      if (id === activeTabId) activate(next[Math.max(0, index - 1)].id, next);
+      if (id === activeTabIdRef.current) activate(next[Math.max(0, index - 1)].id, next);
     },
-    [tabs, activeTabId, activate]
+    [activate]
   );
 
   // 外部改变模式（JOIN 恢复、AI 插入要求回到 SQL、单测受控）→ 激活该类标签
@@ -274,9 +387,12 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
 
   const handleOpenSqlInNewTab = React.useCallback((sql: string) => {
     const newId = openTab('sql');
+    sqlDraftsRef.current[newId] = sql;
+    initialSqlByTabRef.current[newId] = sql;
     setPreviewTargetId(newId);
     setLoadedSqlPreview(sql);
     setPreviewSeq((s) => s + 1);
+    setDraftRevision((v) => v + 1);
   }, [openTab]);
 
   const handleAgentInsertSql = React.useCallback(
@@ -422,11 +538,12 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   }, [findReusableSqlTab, activeTabObj?.id, activate, openTab]);
 
   const openQuackQuery = React.useCallback((service: { id: string; name: string }, sql = '') => {
-    const existing = sql.trim() ? tabs.find((tab) => tab.kind === 'sql'
+    const currentTabs = tabsRef.current;
+    const existing = sql.trim() ? currentTabs.find((tab) => tab.kind === 'sql'
       && tab.source?.type === 'quack' && tab.source.connectionId === service.id
       && sqlDraftsRef.current[tab.id] === sql) : undefined;
     if (existing) {
-      activate(existing.id);
+      activate(existing.id, currentTabs);
       setPreviewDialogOpen(false);
       agentChatBus.setOpen(false);
       return;
@@ -434,7 +551,10 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
     const seq = ++sqlSeqRef.current;
     const tab: WorkbenchTab = { id: `sql-${seq}`, kind: 'sql', seq,
       source: { type: 'quack', connectionId: service.id, connectionName: service.name } };
-    const next = [...tabs, tab];
+    const next = [...currentTabs, tab];
+    sqlDraftsRef.current[tab.id] = sql;
+    initialSqlByTabRef.current[tab.id] = sql;
+    tabsRef.current = next;
     setTabs(next);
     activate(tab.id, next);
     setPreviewTargetId(tab.id);
@@ -442,7 +562,7 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
     setPreviewSeq((value) => value + 1);
     setPreviewDialogOpen(false);
     agentChatBus.setOpen(false);
-  }, [tabs, activate]);
+  }, [activate]);
 
   React.useEffect(() => registerWorkbenchCommand('openQuackQuery', openQuackQuery), [openQuackQuery]);
 
@@ -626,8 +746,250 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
   );
   const handleInsightsExecute = React.useMemo(() => createWrappedExecute('sql'), [createWrappedExecute]);
 
-  const tabLabel = (tab: WorkbenchTab) =>
-    tab.kind === 'sql' ? `${tab.source?.type === 'quack' ? `${tab.source.connectionName} · ` : ''}SQL ${tab.seq ?? ''}`.trim() : t(KIND_META[tab.kind].labelKey);
+  const handleUpdateTabTitle = React.useCallback((tabId: string, nextTitle: string) => {
+    const trimmed = nextTitle.trim();
+    const next = tabsRef.current.map((tab) =>
+      tab.id === tabId ? { ...tab, title: trimmed || undefined } : tab,
+    );
+    tabsRef.current = next;
+    setTabs(next);
+  }, []);
+
+  const handleMarkdownContentChange = React.useCallback((tabId: string, nextContent: string) => {
+    markdownDraftsRef.current[tabId] = nextContent;
+    setMarkdownDrafts((prev) =>
+      prev[tabId] === nextContent ? prev : { ...prev, [tabId]: nextContent },
+    );
+  }, []);
+
+  const resolveEditableSqlTab = React.useCallback(
+    (tabId?: string | null, title?: string | null): WorkbenchTab | undefined => {
+      const sqlTabs = tabsRef.current.filter(
+        (tab) => tab.kind === 'sql' && tab.source?.type !== 'quack',
+      );
+      if (tabId) {
+        const byId = sqlTabs.find((tab) => tab.id === tabId);
+        if (byId) return byId;
+      }
+      const normTitle = normalizeTabTitle(title);
+      if (normTitle) {
+        const byTitle = sqlTabs.find((tab) => normalizeTabTitle(tabLabel(tab)) === normTitle);
+        if (byTitle) return byTitle;
+      }
+      const activeSqlTab = sqlTabs.find((tab) => tab.id === activeTabIdRef.current);
+      if (activeSqlTab) return activeSqlTab;
+      const lastSqlTab = sqlTabs.find((tab) => tab.id === lastSqlTabIdRef.current);
+      return lastSqlTab ?? sqlTabs[0];
+    },
+    [tabLabel],
+  );
+
+  const handleSqlTabAction = React.useCallback(
+    (action: {
+      actionId: string;
+      operation: 'create' | 'update' | 'execute';
+      tabId?: string | null;
+      title: string;
+      sql: string;
+      autoExecute?: boolean;
+    }): { tabId: string; title: string; previousSql?: string; executed: boolean } => {
+      if (action.operation === 'create') {
+        const newId = openTab('sql', { title: action.title });
+        const createdTab = tabsRef.current.find((tab) => tab.id === newId);
+        sqlDraftsRef.current[newId] = action.sql;
+        initialSqlByTabRef.current[newId] = action.sql;
+        const handler = sqlTabHandlersRef.current.get(newId);
+        if (handler) {
+          handler.setSql(action.sql);
+        } else {
+          setPreviewTargetId(newId);
+          setLoadedSqlPreview(action.sql);
+          setPreviewSeq((s) => s + 1);
+        }
+        setDraftRevision((v) => v + 1);
+        const shouldExecute = Boolean(action.autoExecute && action.sql.trim());
+        if (shouldExecute) {
+          void handleRunSqlInResultPanel(action.sql);
+        }
+        return {
+          tabId: newId,
+          title: createdTab ? tabLabel(createdTab) : action.title || 'SQL',
+          executed: shouldExecute,
+        };
+      }
+
+      if (action.operation === 'update') {
+        const target = resolveEditableSqlTab(action.tabId, action.title);
+        if (!target) {
+          const newId = openTab('sql', { title: action.title });
+          const createdTab = tabsRef.current.find((tab) => tab.id === newId);
+          sqlDraftsRef.current[newId] = action.sql;
+          initialSqlByTabRef.current[newId] = action.sql;
+          setPreviewTargetId(newId);
+          setLoadedSqlPreview(action.sql);
+          setPreviewSeq((s) => s + 1);
+          setDraftRevision((v) => v + 1);
+          const shouldExecute = Boolean(action.autoExecute && action.sql.trim());
+          if (shouldExecute) {
+            void handleRunSqlInResultPanel(action.sql);
+          }
+          return {
+            tabId: newId,
+            title: createdTab ? tabLabel(createdTab) : action.title || 'SQL',
+            previousSql: '',
+            executed: shouldExecute,
+          };
+        }
+
+        const handler = sqlTabHandlersRef.current.get(target.id);
+        const previousSql = handler?.getSql() ?? sqlDraftsRef.current[target.id] ?? '';
+        sqlDraftsRef.current[target.id] = action.sql;
+        initialSqlByTabRef.current[target.id] = action.sql;
+        if (handler) {
+          handler.setSql(action.sql);
+        } else {
+          setPreviewTargetId(target.id);
+          setLoadedSqlPreview(action.sql);
+          setPreviewSeq((s) => s + 1);
+        }
+        activate(target.id, tabsRef.current);
+        setDraftRevision((v) => v + 1);
+        const shouldExecute = Boolean(action.autoExecute && action.sql.trim());
+        if (shouldExecute) {
+          void handleRunSqlInResultPanel(action.sql);
+        }
+        return {
+          tabId: target.id,
+          title: tabLabel(target),
+          previousSql,
+          executed: shouldExecute,
+        };
+      }
+
+      // operation === 'execute'
+      const target = resolveEditableSqlTab(action.tabId, action.title);
+      if (target) {
+        activate(target.id, tabsRef.current);
+      }
+      const currentTabSql = target
+        ? sqlTabHandlersRef.current.get(target.id)?.getSql() ?? sqlDraftsRef.current[target.id] ?? ''
+        : '';
+      const sqlToRun = action.sql?.trim() ? action.sql : currentTabSql;
+      const shouldExecute = action.autoExecute !== false && Boolean(sqlToRun.trim());
+      if (shouldExecute) {
+        void handleRunSqlInResultPanel(sqlToRun);
+      }
+      return {
+        tabId: target?.id ?? activeTabIdRef.current,
+        title: target ? tabLabel(target) : action.title || 'SQL',
+        executed: shouldExecute,
+      };
+    },
+    [activate, handleRunSqlInResultPanel, openTab, resolveEditableSqlTab, tabLabel],
+  );
+
+  const handleUndoSqlTabAction = React.useCallback(
+    (tabId: string, previousSql: string) => {
+      const target = tabsRef.current.find((tab) => tab.id === tabId && tab.kind === 'sql');
+      if (!target) return;
+      sqlDraftsRef.current[tabId] = previousSql;
+      initialSqlByTabRef.current[tabId] = previousSql;
+      const handler = sqlTabHandlersRef.current.get(tabId);
+      if (handler) {
+        handler.setSql(previousSql);
+      } else {
+        setPreviewTargetId(tabId);
+        setLoadedSqlPreview(previousSql);
+        setPreviewSeq((s) => s + 1);
+      }
+      activate(tabId, tabsRef.current);
+      setDraftRevision((v) => v + 1);
+    },
+    [activate],
+  );
+
+  const handleFocusTab = React.useCallback(
+    (tabId: string) => {
+      activate(tabId, tabsRef.current);
+    },
+    [activate],
+  );
+
+  const handleMarkdownPageAction = React.useCallback(
+    (action: {
+      actionId: string;
+      operation: 'create' | 'update';
+      tabId?: string | null;
+      title: string;
+      content: string;
+      mode?: 'replace' | 'append';
+    }): { tabId: string; title: string } => {
+      const mdTabs = tabsRef.current.filter((tab) => tab.kind === 'markdown');
+      const byId = action.tabId ? mdTabs.find((tab) => tab.id === action.tabId) : undefined;
+      const normTitle = normalizeTabTitle(action.title);
+      const byTitle = normTitle
+        ? mdTabs.find((tab) => normalizeTabTitle(tabLabel(tab)) === normTitle)
+        : undefined;
+      const activeMd =
+        action.operation === 'update'
+          ? mdTabs.find((tab) => tab.id === activeTabIdRef.current)
+          : undefined;
+      const target = byId ?? byTitle ?? activeMd;
+
+      if (target) {
+        const existingContent = markdownDraftsRef.current[target.id] ?? '';
+        const nextContent =
+          action.mode === 'append' && existingContent.trim()
+            ? `${existingContent.trimEnd()}\n\n${action.content}`
+            : action.content;
+        markdownDraftsRef.current[target.id] = nextContent;
+        setMarkdownDrafts((prev) => ({ ...prev, [target.id]: nextContent }));
+        const trimmedTitle = action.title?.trim();
+        let nextTabs = tabsRef.current;
+        if (trimmedTitle && target.title !== trimmedTitle) {
+          nextTabs = tabsRef.current.map((tab) =>
+            tab.id === target.id ? { ...tab, title: trimmedTitle } : tab,
+          );
+          tabsRef.current = nextTabs;
+          setTabs(nextTabs);
+        }
+        activate(target.id, nextTabs);
+        return {
+          tabId: target.id,
+          title: trimmedTitle || tabLabel(target),
+        };
+      }
+
+      const newId = openTab('markdown', { title: action.title });
+      markdownDraftsRef.current[newId] = action.content;
+      setMarkdownDrafts((prev) => ({ ...prev, [newId]: action.content }));
+      const createdTab = tabsRef.current.find((tab) => tab.id === newId);
+      return {
+        tabId: newId,
+        title: createdTab ? tabLabel(createdTab) : action.title || t('query.markdown.defaultTitle', 'Markdown'),
+      };
+    },
+    [activate, openTab, t, tabLabel],
+  );
+
+  const workbenchTabs = React.useMemo<AgentWorkbenchTab[]>(() => {
+    void draftRevision;
+    return tabs.map((tab) => {
+      const item: AgentWorkbenchTab = {
+        id: tab.id,
+        title: tabLabel(tab),
+        kind: tab.kind,
+        active: tab.id === activeTabObj?.id,
+      };
+      if (tab.kind === 'sql') {
+        item.content =
+          sqlTabHandlersRef.current.get(tab.id)?.getSql() ?? sqlDraftsRef.current[tab.id] ?? '';
+      } else if (tab.kind === 'markdown') {
+        item.content = markdownDraftsRef.current[tab.id] ?? markdownDrafts[tab.id] ?? '';
+      }
+      return item;
+    });
+  }, [tabs, activeTabObj?.id, markdownDrafts, draftRevision, tabLabel]);
 
   const renderPanel = (tab: WorkbenchTab) => {
     const isActive = tab.id === activeTabObj?.id;
@@ -639,7 +1001,9 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
           <SQLQueryPanel
             isActive={isActive && isWorkspaceActive}
             editorFill
-            onSqlChange={(sql) => { sqlDraftsRef.current[tab.id] = sql; }}
+            initialSQL={initialSqlByTabRef.current[tab.id] ?? ''}
+            onSqlChange={getSqlChangeHandler(tab.id)}
+            onRegisterTabHandler={getSqlTabRegisterHandler(tab.id)}
             selectedTables={tab.source?.type === 'quack' ? [] : sqlTablesById[tab.id] || []}
             executionSource={tab.source}
             onExecute={onExecute}
@@ -648,6 +1012,17 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
             previewSQL={tab.id === previewTargetId ? loadedSqlPreview : undefined}
             previewNonce={tab.id === previewTargetId ? previewSeq : undefined}
             onOpenAiSettings={onOpenAiSettings}
+          />
+        );
+      case 'markdown':
+        return (
+          <MarkdownPagePanel
+            title={tabLabel(tab)}
+            content={markdownDrafts[tab.id] ?? ''}
+            onTitleChange={(nextTitle) => handleUpdateTabTitle(tab.id, nextTitle)}
+            onContentChange={(nextContent) => handleMarkdownContentChange(tab.id, nextContent)}
+            onOpenSqlInNewTab={handleOpenSqlInNewTab}
+            onRunSql={handleRunSqlInResultPanel}
           />
         );
       case 'join':
@@ -691,7 +1066,11 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
         target={agentPreview.target}
         selectionRange={agentPreview.selectionRange}
         summary={agentPreview.summary}
-        targetLabel={agentPreview.targetId ? `SQL ${tabs.find((tab) => tab.id === agentPreview.targetId)?.seq ?? ''}` : t('command.newSqlTab', '新建 SQL 标签')}
+        targetLabel={(() => {
+          if (!agentPreview.targetId) return t('command.newSqlTab', '新建 SQL 标签');
+          const found = tabs.find((tab) => tab.id === agentPreview.targetId);
+          return found ? tabLabel(found) : `SQL ${agentPreview.targetId}`;
+        })()}
         stale={agentPreview.stale}
         targetClosed={!!agentPreview.targetId && !tabs.some((tab) => tab.id === agentPreview.targetId)}
         onCancel={() => setAgentPreview(null)}
@@ -785,10 +1164,16 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
             <DropdownMenuContent align="start" className="w-48">
               {(Object.keys(KIND_META) as QueryTabKind[]).filter((kind) => !IS_DEMO || kind !== 'explore').map((kind) => {
                 const Icon = KIND_META[kind].icon;
+                const label =
+                  kind === 'sql'
+                    ? t('command.newSqlTab', '新建 SQL 标签')
+                    : kind === 'markdown'
+                      ? t('query.tabs.newMarkdown', '新建 Markdown 页')
+                      : t(KIND_META[kind].labelKey);
                 return (
                   <DropdownMenuItem key={kind} onSelect={() => openTab(kind)} className="gap-2">
                     <Icon className="h-4 w-4 text-muted-foreground" />
-                    {kind === 'sql' ? t('command.newSqlTab', '新建 SQL 标签') : t(KIND_META[kind].labelKey)}
+                    {label}
                   </DropdownMenuItem>
                 );
               })}
@@ -844,9 +1229,15 @@ export const QueryTabs = React.forwardRef<QueryTabsHandle, QueryTabsProps>(({
           onClose={() => agentChatBus.setOpen(false)}
           selectedTables={(selectedTables || []).map((tbl) => getTableName(tbl))}
           attachDatabases={chatAttachDatabases}
+          workbenchTabs={workbenchTabs}
+          activeTabId={activeTabObj?.id ?? null}
           onInsertSQL={handleAgentInsertSql}
           onOpenInNewTab={handleOpenSqlInNewTab}
           onRunInResultPanel={handleRunSqlInResultPanel}
+          onSqlTabAction={handleSqlTabAction}
+          onUndoSqlTabAction={handleUndoSqlTabAction}
+          onFocusTab={handleFocusTab}
+          onMarkdownPageAction={handleMarkdownPageAction}
           onOpenChart={(spec, queryId) => agentChatBus.openChartInResultPanel(spec, queryId)}
           currentSql={activeSql}
           currentSelection={chatBus.selectionByTab[activeTab as WorkbenchTabId] ?? null}

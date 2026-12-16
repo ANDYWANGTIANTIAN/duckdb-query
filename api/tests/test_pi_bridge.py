@@ -329,3 +329,204 @@ def test_resolve_engine_falls_back_to_builtin_when_pi_not_installed(
 
     monkeypatch.setattr(ai_router, "_is_pi_plugin_ready", lambda: True)
     assert ai_router._resolve_engine({"engine": "pi"}, req) == "pi"  # pylint: disable=protected-access
+
+
+_MOCK_RPC_MULTI_TURN_SCRIPT = r"""
+import json, sys
+
+sessions_reset = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mtype = msg.get("type")
+    if mtype == "new_session":
+        sessions_reset += 1
+        continue
+    if mtype == "prompt":
+        run_id = msg.get("run_id")
+        # Turn 1: tool call with structured partialResult + tool_end with result.isError=True
+        print(json.dumps({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "validate_sql", "args": {"sql": "BAD"}}), flush=True)
+        print(json.dumps({"type": "tool_execution_update", "toolCallId": "tc1", "toolName": "validate_sql", "partialResult": {"summary": "Checking syntax..."}}), flush=True)
+        print(json.dumps({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "validate_sql", "result": {"isError": True, "details": {"ui_summary": "validation failed: syntax"}}}), flush=True)
+        print(json.dumps({"type": "turn_end"}), flush=True)
+        # Turn 2: manage_sql_tab & write_markdown_page + agent_end with fallback text
+        print(json.dumps({
+            "type": "tool_execution_end",
+            "toolCallId": "tc2",
+            "toolName": "manage_sql_tab",
+            "ok": True,
+            "result": {
+                "details": {
+                    "event": "sql_tab_action",
+                    "action_id": "act_1",
+                    "operation": "update",
+                    "tab_id": "sql-1",
+                    "title": "SQL 1",
+                    "sql": "SELECT 1",
+                    "summary": "Updated SQL 1",
+                    "validated": True,
+                    "safe": True,
+                    "auto_execute": True,
+                    "ui_summary": "update & run SQL 1",
+                }
+            },
+        }), flush=True)
+        print(json.dumps({
+            "type": "tool_execution_end",
+            "toolCallId": "tc3",
+            "toolName": "write_markdown_page",
+            "ok": True,
+            "result": {
+                "details": {
+                    "event": "markdown_page_action",
+                    "action_id": "md_1",
+                    "operation": "create",
+                    "tab_id": None,
+                    "title": "Report",
+                    "content": "# Done",
+                    "mode": "replace",
+                    "summary": "Created report",
+                    "ui_summary": "create markdown 'Report'",
+                }
+            },
+        }), flush=True)
+        print(json.dumps({"type": "turn_end"}), flush=True)
+        print(json.dumps({
+            "type": "agent_end",
+            "messages": [
+                {"role": "assistant", "content": [{"type": "text", "text": f"resets={sessions_reset}"}]}
+            ],
+        }), flush=True)
+"""
+
+_MOCK_RPC_ERROR_RESPONSE_SCRIPT = r"""
+import json, sys
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("type") == "prompt":
+        print(json.dumps({"type": "response", "command": "prompt", "success": False, "error": "provider overloaded"}), flush=True)
+"""
+
+
+def test_pi_bridge_multi_turn_does_not_stop_on_turn_end_and_emits_workbench_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pi_bridge, "_get_sessions_dir", lambda: tmp_path)
+    bridge = pi_bridge.PiBridge(
+        command_override=[sys.executable, "-u", "-c", _MOCK_RPC_MULTI_TURN_SCRIPT]
+    )
+
+    async def _run_two_sessions():
+        ev1: List[dict] = []
+        ev2: List[dict] = []
+        try:
+            ctx1 = AgentRunCtx(run_id="run_mt_1", authorized_aliases=[], attach_configs=[], session_id="sess_a")
+            async for ev in bridge.stream_run(
+                ctx1,
+                mode="data_qa",
+                inp={"messages": [{"role": "user", "content": "turn1"}]},
+                context={},
+                messages=[{"role": "user", "content": "turn1"}],
+            ):
+                ev1.append(ev)
+
+            ctx2 = AgentRunCtx(run_id="run_mt_2", authorized_aliases=[], attach_configs=[], session_id="sess_b")
+            async for ev in bridge.stream_run(
+                ctx2,
+                mode="data_qa",
+                inp={"messages": [{"role": "user", "content": "turn2"}]},
+                context={},
+                messages=[{"role": "user", "content": "turn2"}],
+            ):
+                ev2.append(ev)
+        finally:
+            await bridge.shutdown_async()
+        return ev1, ev2
+
+    ev1, ev2 = asyncio.run(_run_two_sessions())
+    tool_upd = next(e for e in ev1 if e["event"] == "tool_update")
+    assert tool_upd["summary"] == "Checking syntax..."
+
+    tc1_end = next(e for e in ev1 if e["event"] == "tool_completed" and e["tool_call_id"] == "tc1")
+    assert tc1_end["ok"] is False
+
+    sql_act = next(e for e in ev1 if e["event"] == "sql_tab_action")
+    assert sql_act["tab_id"] == "sql-1" and sql_act["auto_execute"] is True
+
+    md_act = next(e for e in ev1 if e["event"] == "markdown_page_action")
+    assert md_act["title"] == "Report" and md_act["content"] == "# Done"
+
+    ans1 = next(e for e in ev1 if e["event"] == "answer")
+    assert ans1["result"]["content"] == "resets=1"
+    done1 = ev1[-1]
+    assert done1["usage"]["steps"] == 2
+    assert done1["usage"]["llm_calls"] == 2
+
+    # Second run with different session_id sent another new_session
+    ans2 = next(e for e in ev2 if e["event"] == "answer")
+    assert ans2["result"]["content"] == "resets=2"
+
+
+def test_pi_bridge_handles_rpc_error_response_and_server_port_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pi_bridge, "_get_sessions_dir", lambda: tmp_path)
+    monkeypatch.delenv("DUCKQUERY_PORT", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+
+    bridge = pi_bridge.PiBridge(
+        command_override=[sys.executable, "-u", "-c", _MOCK_RPC_ERROR_RESPONSE_SCRIPT]
+    )
+    bridge.set_server_port(8123)
+    assert bridge.build_launch_env()["DUCKQUERY_PORT"] == "8123"
+
+    ctx = AgentRunCtx(run_id="run_rpc_err", authorized_aliases=[], attach_configs=[])
+
+    async def _run() -> List[dict]:
+        events: List[dict] = []
+        try:
+            async for ev in bridge.stream_run(
+                ctx,
+                mode="data_qa",
+                inp={"messages": [{"role": "user", "content": "fail"}]},
+                context={},
+                messages=[{"role": "user", "content": "fail"}],
+            ):
+                events.append(ev)
+        finally:
+            await bridge.shutdown_async()
+        return events
+
+    events = asyncio.run(_run())
+    err_ev = next(e for e in events if e["event"] == "error")
+    assert "provider overloaded" in err_ev["message"]
+    assert events[-1]["event"] == "done"
+
+
+def test_abort_run_ignores_non_current_run_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge = pi_bridge.PiBridge()
+    interrupted: List[str] = []
+    sent: List[dict] = []
+
+    monkeypatch.setattr(ai_agent_tools, "interrupt_run", interrupted.append)
+    monkeypatch.setattr(bridge, "is_running", lambda: True)
+
+    async def _fake_send(payload: dict) -> None:
+        sent.append(payload)
+
+    monkeypatch.setattr(bridge, "_send_json_line", _fake_send)
+    bridge._current_run_id = "active-run"  # pylint: disable=protected-access
+
+    asyncio.run(bridge.abort_run("other-run"))
+    assert interrupted == ["other-run"]
+    assert sent == []
+
+    asyncio.run(bridge.abort_run("active-run"))
+    assert interrupted == ["other-run", "active-run"]
+    assert sent == [{"type": "abort", "run_id": "active-run"}]

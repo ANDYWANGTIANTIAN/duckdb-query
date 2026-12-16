@@ -178,6 +178,12 @@ def test_cte_name_is_not_mistaken_for_an_out_of_scope_table():
     assert check_sql(sql, ALIASES, limits)[0] is True
 
 
+def test_cte_name_matching_is_case_insensitive():
+    limits = ScopeLimits(local_tables=["guard_orders"])
+    sql = "WITH Summary AS (SELECT * FROM guard_orders) SELECT count(*) AS n FROM summary"
+    assert check_sql(sql, ALIASES, limits)[0] is True
+
+
 @pytest.mark.parametrize(("sql", "expected"), [
     ("SELECT * FROM guard_orders", ["guard_orders"]),
     ("SELECT * FROM sorder.iget_order", ["sorder.iget_order"]),

@@ -8,15 +8,21 @@ import logging
 from datetime import datetime
 from typing import Any, Dict, Literal
 
+from core.common.connection_alias import (
+    generate_connection_alias,
+    normalize_connection_id,
+)
 from core.common.exceptions import ResourceNotFoundError
 from core.common.timezone_utils import format_storage_time_for_response
 from core.data.file_datasource_manager import file_datasource_manager
+from core.database.database_manager import db_manager
 from core.database.federated_attach import resolve_attach_configs
 from models.query_models import AttachDatabase
 from core.database.duckdb_pool import with_system_connection
 from core.services import (
     ai_agent,
     ai_agent_tools,
+    ai_context,
     ai_profiles,
     ai_config,
     ai_sql_guard,
@@ -27,7 +33,7 @@ from core.services.ai_agent_tools import AgentRunCtx
 from core.services.llm_service import AIConfigError, AIDisabledError, LLMService
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from utils.response_helpers import (
     MessageCode,
     create_list_response,
@@ -129,12 +135,37 @@ class AgentLastExecution(BaseModel):
     error_message: str | None = None
 
 
+class AgentWorkbenchTab(BaseModel):
+    id: str
+    title: str = ""
+    kind: Literal["sql", "markdown", "join", "set", "pivot", "explore"] = "sql"
+    active: bool = False
+    content: str = ""
+
+
+class AgentReferencedTable(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    ref: str
+    display: str | None = None
+    source: Literal["local", "external"] = "local"
+    connection_id: str | None = None
+    connection_name: str | None = None
+    db_type: str | None = None
+    alias: str | None = None
+    schema_name: str | None = Field(default=None, alias="schema")
+
+
 class AgentContext(BaseModel):
     tables: list[str] = []
     attach_databases: list[AttachDatabase] = []
     current_sql: str = ""
     locale: str = "zh"
     scope: AgentScope | None = None
+    include_all_datasources: bool = False
+    workbench_tabs: list[AgentWorkbenchTab] = []
+    active_tab_id: str | None = None
+    referenced_tables: list[AgentReferencedTable] = []
     chart_goal: Literal["auto", "trend", "compare", "share", "metric"] = "auto"
     chart_summary: Dict[str, Any] = {}
     selection: AgentSelection | None = None
@@ -219,7 +250,83 @@ def _resolve_engine(cfg: Dict[str, Any], req: AgentRequest) -> str:
     return "pi"
 
 
-def _prepare_agent(req: AgentRequest):
+_SUPPORTED_ATTACH_DB_TYPES = {"mysql", "postgresql", "oracle", "doris", "sqlite", "duckdb"}
+
+
+def _extract_request_port(request: Request | None) -> int | None:
+    """Extract the active listening port from ASGI scope['server'] if available."""
+    if request is None:
+        return None
+    server = request.scope.get("server")
+    if isinstance(server, (tuple, list)) and len(server) >= 2:
+        try:
+            port = int(server[1])
+            if port > 0:
+                return port
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _collect_requested_attaches(ctx_req: AgentContext) -> list[AttachDatabase]:
+    """Build requested AttachDatabase list from explicit attaches, include_all_datasources, and referenced_tables."""
+    requested: list[AttachDatabase] = list(ctx_req.attach_databases or [])
+    seen_conn_ids: set[str] = set()
+    existing_aliases: set[str] = set()
+    for att in requested:
+        cid = normalize_connection_id(str(getattr(att, "connection_id", "") or ""))
+        alias = str(getattr(att, "alias", "") or "").strip()
+        if cid:
+            seen_conn_ids.add(cid)
+        if alias:
+            existing_aliases.add(alias.lower())
+
+    if ctx_req.include_all_datasources and not requested:
+        try:
+            conns = db_manager.list_connections()
+        except Exception as exc:  # noqa: BLE001  # pylint: disable=broad-except
+            logger.warning("agent: failed to list configured datasources: %s", exc)
+            conns = []
+        for conn in conns:
+            db_type = (
+                conn.type.value
+                if hasattr(conn.type, "value")
+                else str(getattr(conn, "type", ""))
+            ).lower()
+            if db_type not in _SUPPORTED_ATTACH_DB_TYPES:
+                continue
+            cid = normalize_connection_id(str(getattr(conn, "id", "") or ""))
+            if not cid or cid in seen_conn_ids:
+                continue
+            alias = generate_connection_alias(conn, existing_aliases)
+            existing_aliases.add(alias.lower())
+            seen_conn_ids.add(cid)
+            requested.append(AttachDatabase(alias=alias, connection_id=cid))
+
+    # Ensure every referenced external table's connection_id is attached too
+    for ref_tbl in (ctx_req.referenced_tables or []):
+        if not ref_tbl.connection_id:
+            continue
+        cid = normalize_connection_id(ref_tbl.connection_id)
+        if not cid or cid in seen_conn_ids:
+            continue
+        alias = (ref_tbl.alias or "").strip()
+        if not alias and "." in (ref_tbl.ref or ""):
+            alias = ref_tbl.ref.split(".", 1)[0].strip().strip('"')
+        if not alias:
+            conn = db_manager.get_connection(cid)
+            if conn is not None:
+                alias = generate_connection_alias(conn, existing_aliases)
+            else:
+                alias = f"ext_{cid[:12]}"
+        existing_aliases.add(alias.lower())
+        seen_conn_ids.add(cid)
+        requested.append(AttachDatabase(alias=alias, connection_id=cid))
+
+    return requested
+
+
+def _prepare_agent(req: AgentRequest, *, server_port: int | None = None):
     """两个 transport(stream / run)的共享准备:profile 解析 + 配置校验 + ctx + runner。
 
     绝不复制两套循环——stream 与 run 消费同一个 run_agent(或 PiBridge.stream_run)。
@@ -239,9 +346,10 @@ def _prepare_agent(req: AgentRequest):
     inp = profile.validate_input(req.input or {})  # 抛 pydantic ValidationError → 路由映射 400
     # 逐别名解析:单个连接失效只排除**该别名**,其余照常授权,并把失败作为 observation
     # 交给 Agent(见 _ctx_data_qa),绝不静默把整个联邦范围缩成本地(Bug 4)。
+    requested_attaches = _collect_requested_attaches(req.context)
     attach_configs: list = []
     unavailable_aliases: list[tuple[str, str]] = []
-    for att in (req.context.attach_databases or []):
+    for att in requested_attaches:
         alias = getattr(att, "alias", None) or (
             att.get("alias") if isinstance(att, dict) else None)
         try:
@@ -258,6 +366,14 @@ def _prepare_agent(req: AgentRequest):
             attach_configs.extend(resolved_one)
         elif alias:  # resolve 因缺 connection_id 等静默跳过 → 也算不可用,明示而非丢弃
             unavailable_aliases.append((str(alias), "unresolved"))
+
+    bounded_tabs = ai_context.truncate_workbench_tabs(
+        [tab.model_dump() for tab in (req.context.workbench_tabs or [])]
+    )
+    referenced_dicts = [
+        ref.model_dump(by_alias=True) for ref in (req.context.referenced_tables or [])
+    ]
+
     ctx = AgentRunCtx(
         run_id=ai_agent.new_run_id(),
         authorized_aliases=[alias for alias, _ in attach_configs],
@@ -268,12 +384,18 @@ def _prepare_agent(req: AgentRequest):
         model=resolved["model"] or "",
         session_id=req.session_id,
         scope_limits=_scope_limits(req.context.scope),
+        workbench_tabs=bounded_tabs,
+        active_tab_id=req.context.active_tab_id,
+        referenced_tables=referenced_dicts,
     )
     context_dict = {
         "tables": req.context.tables,
-        "attach_databases": req.context.attach_databases,
+        "attach_databases": requested_attaches,
         "current_sql": req.context.current_sql,
         "locale": req.context.locale,
+        "workbench_tabs": bounded_tabs,
+        "active_tab_id": req.context.active_tab_id,
+        "referenced_tables": referenced_dicts,
         "chart_goal": req.context.chart_goal,
         "chart_summary": req.context.chart_summary,
         "selection": req.context.selection.model_dump() if req.context.selection else None,
@@ -292,6 +414,7 @@ def _prepare_agent(req: AgentRequest):
             context=context_dict,
             messages=messages,
             max_sql_calls=max(profile.max_sql_calls, 12),
+            server_port=server_port,
         )
     else:
         agen = ai_agent.run_agent(
@@ -304,7 +427,7 @@ def _prepare_agent(req: AgentRequest):
 async def agent_stream_route(req: AgentRequest, request: Request):
     """统一 Agent(SSE)。主要供 data_qa。契约见 docs/API_CONTRACT_FE_BE.md §9.3。"""
     try:
-        agen, ctx = _prepare_agent(req)
+        agen, ctx = _prepare_agent(req, server_port=_extract_request_port(request))
     except ValidationError as exc:
         return error_json_response(400, MessageCode.VALIDATION_ERROR,
                                    f"invalid input for mode '{req.mode}': {exc.errors()[:3]}")
@@ -362,13 +485,13 @@ async def agent_stream_route(req: AgentRequest, request: Request):
 
 
 @router.post("/api/ai/agent/run", tags=["AI"])
-async def agent_run_route(req: AgentRequest):
+async def agent_run_route(req: AgentRequest, request: Request):
     """统一 Agent(非流式 JSON)。供 generate_sql/repair_sql/explain_sql/suggest_chart
     与 MCP。与 stream 复用同一个 run_agent。返回 {result, termination_reason, run_id}——
     成功与各类终止都返回同结构;result 为对应 Profile 的 output_model 或 null。
     """
     try:
-        agen, ctx = _prepare_agent(req)
+        agen, ctx = _prepare_agent(req, server_port=_extract_request_port(request))
     except ValidationError as exc:
         return error_json_response(400, MessageCode.VALIDATION_ERROR,
                                    f"invalid input for mode '{req.mode}': {exc.errors()[:3]}")

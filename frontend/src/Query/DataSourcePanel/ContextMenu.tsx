@@ -8,7 +8,8 @@ import {
   RefreshCw,
   Database,
   Download,
-  BarChart3
+  BarChart3,
+  Sparkles,
 } from 'lucide-react';
 import {
   ContextMenu,
@@ -38,6 +39,7 @@ import {
   getExternalTableDetail,
   getQueryExportDownloadUrl,
   saveQueryExportToPath,
+  type AgentReferencedTable,
 } from '@/api';
 import { isTauri, openExternal } from '@/desktop/openExternal';
 import { pickSavePath } from '@/desktop/saveLocal';
@@ -47,13 +49,36 @@ import { invalidateDataSources } from '@/hooks/useDataSources';
 import { invalidateTableColumns } from '@/hooks/useTableColumns';
 import { invalidateTableOverview } from '@/hooks/useTableOverview';
 import { invalidateAfterTableDelete } from '@/utils/cacheInvalidation';
-import { quoteIdent } from '@/utils/sqlUtils';
+import { generateExternalTableReference, quoteIdent } from '@/utils/sqlUtils';
 import {
   showSuccessToast,
   showErrorToast,
   showDownloadStartedToast,
   showSavedToToast,
 } from '@/utils/toastHelpers';
+import { agentChatBus } from '../SQLQuery/ai/agentChatBus';
+
+export function buildAgentReferencedTable(table: SelectedTableObject): AgentReferencedTable {
+  const { qualifiedName, attachDatabase } = generateExternalTableReference(table);
+  if (table.source === 'external' && table.connection) {
+    return {
+      ref: qualifiedName,
+      display: table.schema ? `${table.schema}.${table.name}` : table.name,
+      source: 'external',
+      connection_id: table.connection.id,
+      connection_name: table.connection.name,
+      db_type: table.connection.type,
+      alias: attachDatabase?.alias,
+      schema: table.schema ?? undefined,
+    };
+  }
+  return {
+    ref: qualifiedName,
+    display: table.name,
+    source: 'local',
+    ...(table.schema ? { schema: table.schema } : {}),
+  };
+}
 
 /**
  * TableContextMenu 组件
@@ -280,6 +305,14 @@ export const TableContextMenu: React.FC<TableContextMenuProps> = ({
           <ContextMenuItem onClick={handlePreview}>
             <Eye className="mr-2 h-4 w-4" />
             <span>{t('dataSource.previewData')}</span>
+          </ContextMenuItem>
+
+          {/* 引用到 AI 对话 - 所有表都可用 */}
+          <ContextMenuItem
+            onClick={() => agentChatBus.addReferencedTable(buildAgentReferencedTable(table))}
+          >
+            <Sparkles className="mr-2 h-4 w-4" />
+            <span>{t('query.ai.referenceInAi', '引用到 AI 对话')}</span>
           </ContextMenuItem>
 
           {/* 刷新表信息 - 所有表都可用 */}

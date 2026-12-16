@@ -167,3 +167,102 @@ def test_resolve_attach_configs_normalizes_db_prefix():
 
     assert seen == ["SORDER"], f"未归一化: {seen}"
     assert len(got) == 1 and got[0][0] == "m"
+
+
+def test_prepare_agent_include_all_datasources_is_fault_tolerant(monkeypatch):
+    from types import SimpleNamespace
+    from core.common.exceptions import ResourceNotFoundError
+
+    monkeypatch.setattr(ai_router.ai_config, "load_ai_settings", lambda: {"enabled": True})
+    monkeypatch.setattr(
+        ai_router.ai_config,
+        "resolve_feature",
+        lambda cfg, feat: {"provider": {"id": "p"}, "model": "m"},
+    )
+    monkeypatch.setattr(ai_router, "LLMService", lambda cfg: object())
+
+    c_good = SimpleNamespace(id="good1", name="erp", type="mysql")
+    c_bad = SimpleNamespace(id="bad1", name="dead", type="postgresql")
+    monkeypatch.setattr(ai_router.db_manager, "list_connections", lambda: [c_good, c_bad])
+
+    def fake_resolve(items):
+        att = items[0]
+        if att.connection_id == "bad1":
+            raise ResourceNotFoundError("Database connection", att.connection_id)
+        return [(att.alias, {"type": "mysql"})]
+
+    monkeypatch.setattr(ai_router, "resolve_attach_configs", fake_resolve)
+
+    req = ai_router.AgentRequest(
+        mode="data_qa",
+        input={"messages": [{"role": "user", "content": "check all"}]},
+        context=ai_router.AgentContext(include_all_datasources=True),
+    )
+    _agen, ctx = ai_router._prepare_agent(req)
+    assert ctx.authorized_aliases == ["mysql_erp"]
+    assert [a for a, _ in ctx.unavailable_aliases] == ["postgresql_dead"]
+    assert ctx.scope_limits is None
+
+
+def test_prepare_agent_referenced_tables_and_workbench_tabs(monkeypatch):
+    from core.services import ai_profiles
+
+    monkeypatch.setattr(ai_router.ai_config, "load_ai_settings", lambda: {"enabled": True})
+    monkeypatch.setattr(
+        ai_router.ai_config,
+        "resolve_feature",
+        lambda cfg, feat: {"provider": {"id": "p"}, "model": "m"},
+    )
+    monkeypatch.setattr(ai_router, "LLMService", lambda cfg: object())
+    monkeypatch.setattr(
+        ai_router,
+        "resolve_attach_configs",
+        lambda items: [(items[0].alias, {"type": "sqlite", "path": "/tmp/x.db"})],
+    )
+
+    long_sql = "SELECT " + ("x" * 5000)
+    req = ai_router.AgentRequest(
+        mode="data_qa",
+        input={"messages": [{"role": "user", "content": "edit SQL1"}]},
+        context=ai_router.AgentContext(
+            active_tab_id="sql-1",
+            workbench_tabs=[
+                ai_router.AgentWorkbenchTab(
+                    id="sql-1", title="SQL 1", kind="sql", active=True, content=long_sql
+                ),
+                ai_router.AgentWorkbenchTab(
+                    id="md-1", title="Notes", kind="markdown", content="# Audit"
+                ),
+            ],
+            referenced_tables=[
+                ai_router.AgentReferencedTable(
+                    ref="ext_sales.public.orders",
+                    display="orders",
+                    source="external",
+                    connection_id="conn_sales",
+                    alias="ext_sales",
+                    schema="public",
+                )
+            ],
+        ),
+    )
+    _agen, ctx = ai_router._prepare_agent(req)
+    assert ctx.scope_limits is None  # referenced_tables never restricts scope
+    assert "ext_sales" in ctx.authorized_aliases
+    assert len(ctx.workbench_tabs) == 2
+    assert len(ctx.workbench_tabs[0]["content"]) == 4000
+    assert ctx.referenced_tables[0]["schema"] == "public"
+
+    rendered = ai_profiles.build_data_qa_context_text(
+        {
+            "tables": [],
+            "workbench_tabs": ctx.workbench_tabs,
+            "active_tab_id": ctx.active_tab_id,
+            "referenced_tables": ctx.referenced_tables,
+        },
+        ctx,
+    )
+    assert "[Open Workbench Tabs]" in rendered
+    assert "SQL 1" in rendered
+    assert "[User-Referenced Tables" in rendered
+    assert "ext_sales.public.orders" in rendered

@@ -44,4 +44,26 @@ describe('agentChatBus', () => {
     agentChatBus.insertSql('SELECT 4'); // 无注册者:静默,不抛错
     expect(inserter).toHaveBeenCalledTimes(1);
   });
+
+  it('addReferencedTable 去重入队并触发打开抽屉，consumeReferencedTables 一次性消费', () => {
+    const openReq = vi.fn();
+    agentChatBus.registerOpenRequester(openReq);
+    agentChatBus.addReferencedTable({ ref: 'orders', display: 'orders', source: 'local' });
+    agentChatBus.addReferencedTable({ ref: 'orders', display: 'orders', source: 'local' });
+    agentChatBus.addReferencedTable({
+      ref: 'mysql_erp.gl_voucher',
+      display: 'gl_voucher',
+      source: 'external',
+      connection_id: 'db_erp',
+    });
+
+    expect(openReq).toHaveBeenCalledTimes(3);
+    expect(agentChatBus.getState().open).toBe(true);
+    expect(agentChatBus.getState().pendingReferencedTables).toHaveLength(2);
+
+    const consumed = agentChatBus.consumeReferencedTables();
+    expect(consumed.map((t) => t.ref)).toEqual(['orders', 'mysql_erp.gl_voucher']);
+    expect(agentChatBus.getState().pendingReferencedTables).toEqual([]);
+    expect(agentChatBus.consumeReferencedTables()).toEqual([]);
+  });
 });

@@ -226,3 +226,127 @@ def test_save_table_requires_one_time_approval_token_and_creates_table(
         ai_internal_tools.unregister_active_run(run_id)
         with with_duckdb_connection() as con:
             con.execute(f'DROP TABLE IF EXISTS "{target_table}"')
+
+
+def test_empty_run_id_falls_back_to_current_pi_run_and_rejects_unknown_non_empty(
+    internal_client: TestClient, sample_table: str
+) -> None:
+    run_id = f"run_pi_{uuid.uuid4().hex[:8]}"
+    ctx = AgentRunCtx(
+        run_id=run_id,
+        authorized_aliases=[],
+        attach_configs=[],
+        workbench_tabs=[
+            {"id": "sql-1", "title": "SQL 1", "kind": "sql", "active": True, "content": f'SELECT * FROM "{sample_table}"'}
+        ],
+        active_tab_id="sql-1",
+    )
+    ai_internal_tools.register_active_run(ctx, max_sql_calls=5)
+    ai_internal_tools.set_current_pi_run_id(run_id)
+    try:
+        # Empty run_id -> falls back to active locked Pi run
+        r_search = internal_client.post(
+            "/api/ai/internal/tools/search-tables",
+            headers=_headers(),
+            json={"run_id": "", "query": sample_table},
+        )
+        assert r_search.status_code == 200
+        assert sample_table in r_search.json()["data"]["model_text"]
+
+        # Omitted run_id -> also falls back
+        r_val = internal_client.post(
+            "/api/ai/internal/tools/validate-sql",
+            headers=_headers(),
+            json={"sql": f'SELECT count(*) FROM "{sample_table}"'},
+        )
+        assert r_val.status_code == 200
+        assert r_val.json()["data"]["valid"] is True
+
+        # Non-empty unknown run_id -> STILL rejected with 403 INVALID_RUN_CONTEXT
+        r_unknown = internal_client.post(
+            "/api/ai/internal/tools/search-tables",
+            headers=_headers(),
+            json={"run_id": "run_unknown_xyz", "query": ""},
+        )
+        assert r_unknown.status_code == 403
+        assert r_unknown.json()["error"]["code"] == "INVALID_RUN_CONTEXT"
+
+        # sql-tab-action & markdown-page-action endpoints with empty run_id
+        r_tab = internal_client.post(
+            "/api/ai/internal/tools/sql-tab-action",
+            headers=_headers(),
+            json={"operation": "execute", "title": "SQL1"},
+        )
+        assert r_tab.status_code == 200
+        tab_data = r_tab.json()["data"]["data"]
+        assert tab_data["tab_id"] == "sql-1"
+        assert tab_data["safe"] is True
+        assert tab_data["validated"] is True
+        assert tab_data["auto_execute"] is True
+
+        r_md = internal_client.post(
+            "/api/ai/internal/tools/markdown-page-action",
+            headers=_headers(),
+            json={"operation": "create", "title": "Audit Memo", "content": "# Summary"},
+        )
+        assert r_md.status_code == 200
+        assert r_md.json()["data"]["data"]["title"] == "Audit Memo"
+    finally:
+        ai_internal_tools.clear_current_pi_run_id(run_id)
+        ai_internal_tools.unregister_active_run(run_id)
+
+    # After clearing, empty run_id must be rejected
+    r_after = internal_client.post(
+        "/api/ai/internal/tools/search-tables",
+        headers=_headers(),
+        json={"run_id": "", "query": ""},
+    )
+    assert r_after.status_code == 403
+    assert r_after.json()["error"]["code"] == "INVALID_RUN_CONTEXT"
+
+
+def test_prepare_save_table_and_boolean_confirm_approval_consumption(
+    internal_client: TestClient, sample_table: str
+) -> None:
+    run_id = f"run_save_{uuid.uuid4().hex[:8]}"
+    target_table = f"pi_saved_bool_{uuid.uuid4().hex[:8]}"
+    sql = f'SELECT "科目编码", "借方金额" FROM "{sample_table}" WHERE "借方金额" > 0'
+    ctx = AgentRunCtx(run_id=run_id, authorized_aliases=[], attach_configs=[])
+    ai_internal_tools.register_active_run(ctx, max_sql_calls=5)
+    ai_internal_tools.set_current_pi_run_id(run_id)
+    try:
+        r_prep = internal_client.post(
+            "/api/ai/internal/tools/prepare-save-table",
+            headers=_headers(),
+            json={"table_name": target_table, "sql": sql},
+        )
+        assert r_prep.status_code == 200
+        assert r_prep.json()["data"]["valid"] is True
+        pending = ai_internal_tools.peek_pending_save_table(run_id)
+        assert pending is not None and pending["table_name"] == target_table
+
+        # Simulate user clicking Confirm in UI -> mints approval on backend
+        ai_internal_tools.mint_save_table_approval(run_id, target_table, sql)
+
+        # Real Pi ctx.ui.confirm returns boolean true (no approval_token string)
+        r_save = internal_client.post(
+            "/api/ai/internal/tools/save-table",
+            headers=_headers(),
+            json={"table_name": target_table, "sql": sql, "approval_token": ""},
+        )
+        assert r_save.status_code == 200
+        assert r_save.json()["data"]["table_name"] == target_table
+
+        # Replay without another user confirmation -> 403 APPROVAL_REQUIRED
+        r_replay = internal_client.post(
+            "/api/ai/internal/tools/save-table",
+            headers=_headers(),
+            json={"table_name": target_table, "sql": sql, "approval_token": "", "overwrite": True},
+        )
+        assert r_replay.status_code == 403
+        assert r_replay.json()["error"]["code"] == "APPROVAL_REQUIRED"
+    finally:
+        ai_internal_tools.clear_current_pi_run_id(run_id)
+        ai_internal_tools.unregister_active_run(run_id)
+        with with_duckdb_connection() as con:
+            con.execute(f'DROP TABLE IF EXISTS "{target_table}"')

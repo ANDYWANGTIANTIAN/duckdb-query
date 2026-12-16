@@ -19,6 +19,7 @@ const FILTER_NAMES: Record<string, string> = {
   json: 'JSON',
   xlsx: 'Excel',
   parquet: 'Parquet',
+  md: 'Markdown',
 };
 
 /** 弹原生存盘对话框，默认系统下载目录；返回选定的绝对路径，取消返回 null。 */

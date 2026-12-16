@@ -222,6 +222,14 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({ previewSQL, prev
   const resultPanelRef = React.useRef<ImperativePanelHandle>(null);
   const queryTabsRef = React.useRef<QueryTabsHandle>(null);
 
+  const handleExecuteAndExpandResult = React.useCallback<typeof handleQueryExecute>(
+    (...args) => {
+      resultPanelRef.current?.expand();
+      return handleQueryExecute(...args);
+    },
+    [handleQueryExecute],
+  );
+
   // 图表下钻:把明细 SQL 回填进 SQL 编辑器(不自动执行)
   const handleDrilldown = React.useCallback((sql: string, source?: TableSource) => {
     queryTabsRef.current?.loadSql(sql, 'sql', { source });
@@ -230,6 +238,13 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({ previewSQL, prev
   const [desktopAiDock, setDesktopAiDock] = React.useState<HTMLDivElement | null>(null);
   const [mobileAiDock, setMobileAiDock] = React.useState<HTMLDivElement | null>(null);
   const { open: aiOpen } = useAgentChatBus();
+  React.useEffect(
+    () =>
+      agentChatBus.registerOpenRequester(() => {
+        agentChatBus.setOpen(true);
+      }),
+    [],
+  );
   const [savedOpen, setSavedOpen] = React.useState(false);
   const [historyOpen, setHistoryOpen] = React.useState(false);
   const { history, deleteHistoryItem, clearHistory } = useGlobalHistory();
@@ -369,7 +384,7 @@ export const QueryWorkspace: React.FC<QueryWorkspaceProps> = ({ previewSQL, prev
                 joinRestoreRequest={joinRestoreRequest}
                 restoreJoinWorkspace={restoreJoinWorkspace}
                 onClearJoinRestoreRequest={clearJoinRestoreRequest}
-                onExecute={handleQueryExecute}
+                onExecute={handleExecuteAndExpandResult}
                 onCancel={cancelQuery}
                 isCancelling={isCancelling}
                 onDisplayPreview={displayQueryPreview}

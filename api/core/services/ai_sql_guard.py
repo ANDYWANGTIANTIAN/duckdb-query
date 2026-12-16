@@ -142,7 +142,7 @@ def _denied_reason_for_table(
         # ReadCSV/ReadParquet/Anonymous/Literal 等一切非普通标识符的 FROM 目标
         return f"table function or non-identifier relation is not allowed: {table.sql()[:80]}"
     name = str(this.name)
-    if name in cte_names and not table.db and not table.catalog:
+    if name.lower() in cte_names and not table.db and not table.catalog:
         return None  # CTE 引用
     if "/" in name or "\\" in name or "://" in name:
         return f"file path or URL relation is not allowed: {name[:80]}"
@@ -192,7 +192,7 @@ def check_sql(
     if tree.find(exp.Command) is not None:
         return False, "command statement is not allowed"
 
-    cte_names = {str(cte.alias) for cte in tree.find_all(exp.CTE) if cte.alias}
+    cte_names = {str(cte.alias).lower() for cte in tree.find_all(exp.CTE) if cte.alias}
 
     for table in tree.find_all(exp.Table):
         reason = _denied_reason_for_table(table, allowed, cte_names, limits)

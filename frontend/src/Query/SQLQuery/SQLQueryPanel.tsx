@@ -108,10 +108,17 @@ function diagnosticFromApiError(
   };
 }
 
+export interface SqlTabImperativeHandler {
+  setSql: (sql: string) => void;
+  getSql: () => string;
+}
+
 export interface SQLQueryPanelProps {
   executionSource?: TableSource;
   /** Report each kept-alive editor draft for the AI change preview. */
   onSqlChange?: (sql: string) => void;
+  /** Register per-tab imperative SQL getter/setter regardless of active state (for AI tab editing). */
+  onRegisterTabHandler?: (handler: SqlTabImperativeHandler | null) => void;
   /** 初始 SQL */
   initialSQL?: string;
   /** 选中的表名（用于自动生成 SQL）- 旧接口，保留兼容 */
@@ -160,6 +167,7 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
   executionSource,
   initialSQL = '',
   onSqlChange,
+  onRegisterTabHandler,
   selectedTables = [],
   onExecute,
   onExecuteSuccess,
@@ -466,6 +474,25 @@ export const SQLQueryPanel: React.FC<SQLQueryPanelProps> = ({
     }
     setSQL(nextSql);
   }, [invalidateSqlDiagnostic, maxQueryRows, setSQL, systemLimitedSql]);
+
+  const latestSqlRef = useRef(sql);
+  latestSqlRef.current = sql;
+  const handleSQLChangeRef = useRef(handleSQLChange);
+  handleSQLChangeRef.current = handleSQLChange;
+
+  useEffect(() => {
+    if (!onRegisterTabHandler) return undefined;
+    const handler: SqlTabImperativeHandler = {
+      setSql: (nextSql: string) => {
+        handleSQLChangeRef.current(nextSql);
+      },
+      getSql: () => latestSqlRef.current,
+    };
+    onRegisterTabHandler(handler);
+    return () => {
+      onRegisterTabHandler(null);
+    };
+  }, [onRegisterTabHandler]);
 
   // 全局对话抽屉的「插入编辑器」经总线回填到本编辑器;编辑器内容与选区同步给
   // 抽屉的「解释/优化当前 SQL」与局部选区替换
